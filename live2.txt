@@ -1,0 +1,2 @@
+港澳台,#genre#
+凤凰资讯,http://221.7.175.154:8445/tsfile/live/1021_1.m3u8?key=txiptv&playlive=1&authid=0
