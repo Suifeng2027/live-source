@@ -1,6 +1,6 @@
 /* ==========================================================================
    MYTV会员管理后台 - 前端交互逻辑
-   纯本地模拟，不调用任何后端 API，不连接线上数据库
+   对接 /api/admin/* 真实接口，认证由 Cloudflare Access 在边缘完成
    ========================================================================== */
 
 (function () {
@@ -274,6 +274,28 @@
       error: null,
       loaded: false
     },
+    // 「即将到期」列表的服务端缓存（真实数据），与会员管理主列表完全隔离
+    expiringPage: {
+      list: [],
+      total: 0,
+      page: 1,
+      pageSize: 100,
+      totalPages: 1,
+      loading: false,
+      error: null,
+      loaded: false
+    },
+    // 「已停用」列表的服务端缓存（真实数据），与会员管理主列表、即将到期列表完全隔离
+    disabledPage: {
+      list: [],
+      total: 0,
+      page: 1,
+      pageSize: 100,
+      totalPages: 1,
+      loading: false,
+      error: null,
+      loaded: false
+    },
     // 操作日志列表的服务端分页缓存（真实数据），与模拟数组 logs 完全隔离
     logPage: {
       list: [],
@@ -284,14 +306,48 @@
       loading: false,
       error: null,
       loaded: false
+    },
+    // 操作日志筛选条件（与会员管理的 state.filters 完全独立）
+    logFilters: { type: '' },
+    // 仪表盘统计的服务端缓存（真实数据），与会员列表、即将到期、已停用、操作日志状态完全隔离
+    dashboard: {
+      stats: { total: null, active: null, expiring: null, disabled: null },
+      loading: false,
+      error: null,
+      // 首页「最近操作」的服务端缓存（真实数据），与日志管理页 state.logPage 完全隔离
+      recentLogs: {
+        list: [],
+        loading: false,
+        error: null,
+        loaded: false
+      }
     }
   };
 
   // 会员列表请求序号：只有最新一次请求的响应允许写入界面状态
   let membersRequestSeq = 0;
 
+  // 「即将到期」请求序号：与主列表相互独立，避免相互覆盖
+  let expiringRequestSeq = 0;
+
+  // 「已停用」请求序号：与主列表、即将到期相互独立，避免相互覆盖
+  let disabledRequestSeq = 0;
+
   // 操作日志请求序号：与会员列表相互独立，同样只允许最新请求写入界面
   let logsRequestSeq = 0;
+
+  // 仪表盘统计请求序号：与所有列表请求相互独立
+  let dashboardRequestSeq = 0;
+
+  // 首页「最近操作」请求序号：与仪表盘统计、日志管理页请求相互独立
+  let recentLogsRequestSeq = 0;
+
+  // 会员写操作成功后标记日志缓存过期：只置 loaded=false，不在此发起任何请求
+  // 首页「最近操作」与日志管理页缓存相互独立，由下次进入对应页面时按需重载
+  function invalidateLogs() {
+    state.dashboard.recentLogs.loaded = false;
+    state.logPage.loaded = false;
+  }
 
   // ========== Toast 提示 ==========
   function toast(msg, type) {
@@ -315,12 +371,12 @@
 
   // ========== 导航切换 ==========
   const VIEW_META = {
-    dashboard: { title: '首页概览', subtitle: '数据为本地模拟，未连接线上服务' },
-    members: { title: '会员管理', subtitle: '搜索、筛选、续费、停用等操作均为本地模拟' },
+    dashboard: { title: '首页概览', subtitle: '统计与最近操作记录均来自线上服务' },
+    members: { title: '会员管理', subtitle: '搜索、筛选、续费、停用等操作实时写入线上会员数据' },
     expiring: { title: '即将到期', subtitle: '有效期剩余 30 天以内的会员' },
     disabled: { title: '已停用会员', subtitle: 'vip=0 的会员记录' },
-    logs: { title: '操作日志', subtitle: '所有操作均记录到本地日志（模拟）' },
-    settings: { title: '系统设置', subtitle: '演示配置，修改仅在本地生效' }
+    logs: { title: '操作日志', subtitle: '所有操作均记录到操作日志' },
+    settings: { title: '系统设置', subtitle: '续费默认天数等前端默认参数' }
   };
 
   function showView(name) {
@@ -332,7 +388,7 @@
       v.classList.toggle('active', v.id === 'view-' + name);
     });
     const meta = VIEW_META[name];
-    $('pageTitle').innerHTML = meta.title + ' <span class="demo-tag">DEMO</span>';
+    $('pageTitle').textContent = meta.title;
     $('pageSubtitle').textContent = meta.subtitle;
     closeSidebar();
     render();
@@ -340,14 +396,28 @@
 
   function render() {
     switch (state.view) {
-      case 'dashboard': renderDashboard(); break;
+      case 'dashboard':
+        renderDashboard();
+        // 每次进入仪表盘都重新拉取，避免会员操作后仍显示旧统计；请求进行中不重复发起
+        if (!state.dashboard.loading) loadDashboardStats();
+        // 最近操作只在首次进入（或上次加载失败）时拉取，来回切换导航不重复请求
+        if (!state.dashboard.recentLogs.loaded && !state.dashboard.recentLogs.loading) loadRecentLogs();
+        break;
       case 'members':
         renderMembers();
         // 首次进入会员管理视图才加载；请求失败后离开再进入会再次尝试加载，但不代表会自动无限重试
         if (!state.memberPage.loaded && !state.memberPage.loading) loadMembers();
         break;
-      case 'expiring': renderExpiring(); break;
-      case 'disabled': renderDisabled(); break;
+      case 'expiring':
+        renderExpiring();
+        // 首次进入（或上次加载失败）才请求；续费成功后会主动刷新
+        if (!state.expiringPage.loaded && !state.expiringPage.loading) loadExpiringMembers();
+        break;
+      case 'disabled':
+        renderDisabled();
+        // 首次进入（或上次加载失败）才请求；恢复成功后会主动刷新
+        if (!state.disabledPage.loaded && !state.disabledPage.loading) loadDisabledMembers();
+        break;
       case 'logs':
         renderLogs();
         // 首次进入操作日志视图才加载；失败后离开再进入会再次尝试加载
@@ -357,67 +427,193 @@
     }
   }
 
-  // ========== 首页概览 ==========
+  // ========== 首页概览（统计数据为真实后端数据） ==========
+  // 四项统计口径与后端 status 计算保持一致：
+  // - 会员总数：members 表全部记录数（包含有效、即将到期、已过期、未开始、已停用）
+  // - 有效会员：status=active（vip=1、起止时间有效、剩余天数 > 30）
+  // - 30天内到期：status=expiring（剩余天数 1～30 天）
+  // - 已停用：status=disabled（vip!=1，或起止时间无效）
+  const DASHBOARD_STAT_DEFS = [
+    { key: 'total', elId: 'statTotal', status: '' },
+    { key: 'active', elId: 'statActive', status: 'active' },
+    { key: 'expiring', elId: 'statExpiring', status: 'expiring' },
+    { key: 'disabled', elId: 'statDisabled', status: 'disabled' }
+  ];
+
+  const DASHBOARD_LOAD_ERROR_TEXT = {
+    members_list_failed: '服务端统计查询失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证',
+    forbidden: '无权限访问'
+  };
+
   function renderDashboard() {
-    const total = members.length;
-    const active = members.filter(m => statusOf(m) === 'active').length;
-    const expiring = members.filter(m => statusOf(m) === 'expiring').length;
-    const disabled = members.filter(m => statusOf(m) === 'disabled').length;
-    $('statTotal').textContent = total;
-    $('statActive').textContent = active;
-    $('statExpiring').textContent = expiring;
-    $('statDisabled').textContent = disabled;
+    renderDashboardStats();
     renderGrowthChart();
     renderRecentLogs();
   }
 
+  function renderDashboardStats() {
+    const d = state.dashboard;
+    DASHBOARD_STAT_DEFS.forEach(def => {
+      const el = $(def.elId);
+      if (!el) return;
+      const value = d.stats[def.key];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        el.textContent = String(value);
+        el.title = '';
+      } else {
+        // 加载中或失败时显示明确占位，绝不以 0 冒充统计结果
+        el.textContent = '—';
+        el.title = d.error ? ('统计不可用：' + d.error) : '统计加载中';
+      }
+    });
+  }
+
+  // 每项统计独立请求：只读取后端返回的全库 total，不读取任何分页明细
+  async function fetchMemberTotal(status) {
+    const query = '?page=1&pageSize=1' + (status ? '&status=' + encodeURIComponent(status) : '');
+    const res = await api('GET', '/members' + query);
+    const data = res && res.data ? res.data : null;
+    const total = data ? Number(data.total) : NaN;
+    if (!data || typeof data.total !== 'number' || !Number.isFinite(total) || total < 0) {
+      throw apiError('invalid_json', 200, 200, '返回数据格式异常');
+    }
+    return total;
+  }
+
+  async function loadDashboardStats() {
+    const d = state.dashboard;
+    const requestId = ++dashboardRequestSeq;
+
+    d.loading = true;
+    d.error = null;
+    renderDashboardStats();
+
+    // 四项统计互不影响：单项失败只把该项置为不可用，不污染其他项
+    const results = await Promise.all(DASHBOARD_STAT_DEFS.map(def =>
+      fetchMemberTotal(def.status).then(
+        value => ({ ok: true, value }),
+        err => ({ ok: false, err })
+      )
+    ));
+    if (requestId !== dashboardRequestSeq) return; // 旧请求：丢弃响应，不写任何共享状态
+
+    const stats = {};
+    let firstError = null;
+    DASHBOARD_STAT_DEFS.forEach((def, i) => {
+      const r = results[i];
+      if (r.ok) {
+        stats[def.key] = r.value;
+      } else {
+        stats[def.key] = null; // 失败不显示 0，也不回退模拟数据
+        if (!firstError) firstError = r.err;
+      }
+    });
+
+    d.stats = stats;
+    d.error = null;
+    if (firstError) {
+      const code = firstError && firstError.msg ? String(firstError.msg) : '';
+      d.error = DASHBOARD_LOAD_ERROR_TEXT[code] || code || '网络异常或响应不可用';
+      toast('仪表盘统计加载失败：' + d.error, 'error');
+    }
+    d.loading = false;
+    renderDashboardStats();
+  }
+
+  // 会员增长趋势：后端当前只提供会员明细分页（pageSize 上限 100），没有按 created_at 的
+  // 时间范围筛选或聚合统计，无法在安全请求量下准确计算每日/每月新增。
+  // 因此保留卡片外观，明确展示不可用状态，不使用随机数或模拟 members 伪造曲线。
   function renderGrowthChart() {
-    const points = [];
-    let base = Math.floor(members.length * 0.4);
-    const now = new Date();
-    for (let i = 11; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      base += Math.floor(Math.random() * 8) + 1;
-      points.push({ label: (d.getMonth() + 1) + '月', value: base });
-    }
-    const W = 720, H = 260, PAD = { l: 40, r: 16, t: 16, b: 30 };
-    const cw = W - PAD.l - PAD.r, ch = H - PAD.t - PAD.b;
-    const max = Math.max(...points.map(p => p.value)) * 1.15;
-    const stepX = cw / (points.length - 1);
-    const y = (v) => PAD.t + ch - (v / max) * ch;
-    const x = (i) => PAD.l + i * stepX;
+    const box = $('growthChart');
+    if (!box) return;
+    const card = box.closest('.card');
+    const desc = card ? card.querySelector('.card-desc') : null;
+    if (desc) desc.textContent = '最近 12 个月（后端暂未提供聚合统计）';
+    box.innerHTML = `<div style="min-height:240px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--text-muted);font-size:13px;text-align:center;padding:0 24px;">
+      <div>会员增长趋势暂不可用</div>
+      <div style="font-size:12px;">后端暂未提供按会员创建时间聚合的统计接口</div>
+    </div>`;
+  }
 
-    let path = '';
-    points.forEach((p, i) => {
-      path += (i === 0 ? 'M' : 'L') + x(i).toFixed(1) + ',' + y(p.value).toFixed(1) + ' ';
-    });
-    const area = path + `L${x(points.length - 1)},${PAD.t + ch} L${x(0)},${PAD.t + ch} Z`;
+  // 首页「最近操作」：只认后端真实日志，页面需要的最新条数与后端排序（id DESC）保持一致
+  const RECENT_LOGS_LIMIT = 5;
 
-    let svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet">`;
-    for (let i = 0; i <= 4; i++) {
-      const gy = PAD.t + (ch / 4) * i;
-      const val = Math.round(max - (max / 4) * i);
-      svg += `<line x1="${PAD.l}" y1="${gy}" x2="${W - PAD.r}" y2="${gy}" stroke="#30363d" stroke-width="1"/>`;
-      svg += `<text x="${PAD.l - 6}" y="${gy + 4}" fill="#6e7681" font-size="11" text-anchor="end">${val}</text>`;
+  const RECENT_LOGS_ERROR_TEXT = {
+    logs_query_failed: '操作日志查询失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证',
+    forbidden: '无权限访问'
+  };
+
+  async function loadRecentLogs() {
+    const r = state.dashboard.recentLogs;
+    const requestId = ++recentLogsRequestSeq;
+
+    r.loading = true;
+    r.error = null;
+    renderRecentLogs(); // 首次显示「加载中…」
+
+    try {
+      // 后端按 id DESC 返回，page=1 即最新记录；pageSize 上限 100，首页只需要 5 条
+      const res = await api('GET', '/logs?page=1&pageSize=' + RECENT_LOGS_LIMIT);
+      if (requestId !== recentLogsRequestSeq) return; // 旧请求：丢弃响应，不写任何共享状态
+
+      const data = res && res.data ? res.data : null;
+      if (!data || !Array.isArray(data.list)) {
+        throw apiError('invalid_json', 200, 200, '返回数据格式异常');
+      }
+
+      // 不改变后端返回顺序，只截取首页需要的条数
+      r.list = data.list.slice(0, RECENT_LOGS_LIMIT);
+      r.loaded = true;
+      r.loading = false;
+      r.error = null;
+      renderRecentLogs();
+    } catch (err) {
+      if (requestId !== recentLogsRequestSeq) return; // 旧请求失败：不覆盖新请求的状态
+      r.loading = false;
+      r.loaded = false;
+      r.list = []; // 失败时清空，绝不回退到模拟 logs 数组
+      const code = err && err.msg ? String(err.msg) : '';
+      r.error = RECENT_LOGS_ERROR_TEXT[code] || code || '网络异常或响应不可用';
+      renderRecentLogs();
     }
-    svg += `<path d="${area}" fill="rgba(16,185,129,0.12)"/>`;
-    svg += `<path d="${path}" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round"/>`;
-    points.forEach((p, i) => {
-      svg += `<circle cx="${x(i)}" cy="${y(p.value)}" r="3.5" fill="#10b981"/>`;
-      svg += `<text x="${x(i)}" y="${H - 10}" fill="#8b949e" font-size="11" text-anchor="middle">${p.label}</text>`;
-    });
-    svg += '</svg>';
-    $('growthChart').innerHTML = svg;
   }
 
   function renderRecentLogs() {
-    const list = logs.slice(0, 5);
-    $('recentLogs').innerHTML = list.map(l => `
+    const box = $('recentLogs');
+    if (!box) return;
+    const r = state.dashboard.recentLogs;
+
+    // 失败：只显示错误与重试入口，不回退模拟数据
+    if (r.error) {
+      box.innerHTML = `<div style="color:var(--danger);padding:12px 0;font-size:13px;">操作日志加载失败：${escapeHtml(r.error)}<br><button class="page-btn" id="recentLogsReloadBtn" style="margin-top:8px;">重新加载</button></div>`;
+      const reloadBtn = $('recentLogsReloadBtn');
+      if (reloadBtn) reloadBtn.addEventListener('click', () => loadRecentLogs());
+      return;
+    }
+
+    // 首次加载
+    if (r.loading && !r.loaded) {
+      box.innerHTML = `<div style="color:var(--text-muted);padding:12px 0;font-size:13px;">加载中…</div>`;
+      return;
+    }
+
+    // 空数据
+    if (!r.list.length) {
+      box.innerHTML = `<div style="color:var(--text-muted);padding:12px 0;font-size:13px;">暂无操作记录</div>`;
+      return;
+    }
+
+    // 正常数据：time 为 Unix 秒；action 映射中文；detail 为空显示占位符
+    box.innerHTML = r.list.map(l => `
       <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border);font-size:13px;">
-        <div><strong>${escapeHtml(l.type)}</strong> · ${escapeHtml(l.target)} <span style="color:var(--text-muted);">· ${escapeHtml(l.result)}</span></div>
+        <div><strong>${escapeHtml(LOG_ACTION_LABELS[l.action] || l.action)}</strong> · ${escapeHtml(l.target)} <span style="color:var(--text-muted);">· ${escapeHtml(l.admin)} · ${escapeHtml(l.detail || '—')}</span></div>
         <div style="color:var(--text-muted);font-size:12px;">${fmtDate(l.time)}</div>
       </div>
-    `).join('') || '<div style="color:var(--text-muted);padding:12px 0;">暂无记录</div>';
+    `).join('');
   }
 
   // ========== 会员筛选 ==========
@@ -532,16 +728,17 @@
   }
 
   function actionButtons(m, locked) {
-    // 真实会员行：这些操作尚未接入 API，明确禁用，避免误调模拟逻辑或真实 ID 与模拟 ID 碰撞
+    // 真实会员行：各操作均已接入 API，通过 data-source="real" 显式标记真实来源
     if (locked) {
-      const dis = 'disabled title="该操作将在后续阶段接入真实接口" style="opacity:.45;cursor:not-allowed;"';
       return `
       <div class="row-actions">
-        <button class="action-btn" ${dis}>详情</button>
-        <button class="action-btn" ${dis}>续费</button>
-        <button class="action-btn" ${dis}>改手机号</button>
-        <button class="action-btn" ${dis}>改设备ID</button>
-        <button class="action-btn danger" ${dis}>停用</button>
+        <button class="action-btn" data-act="view" data-id="${m.id}" data-source="real">详情</button>
+        <button class="action-btn" data-act="renew" data-id="${m.id}" data-source="real">续费</button>
+        <button class="action-btn" data-act="phone" data-id="${m.id}" data-source="real">改手机号</button>
+        <button class="action-btn" data-act="device" data-id="${m.id}" data-source="real">改设备ID</button>
+        ${statusOf(m) === 'disabled'
+          ? `<button class="action-btn" data-act="restore" data-id="${m.id}" data-source="real">恢复</button>`
+          : `<button class="action-btn danger" data-act="disable" data-id="${m.id}" data-source="real">停用</button>`}
       </div>`;
     }
     const s = statusOf(m);
@@ -630,80 +827,214 @@
       btn.addEventListener('click', () => {
         const id = parseInt(btn.dataset.id, 10);
         const act = btn.dataset.act;
-        if (act === 'view') viewDetail(id);
-        else if (act === 'renew') renewMember(id);
-        else if (act === 'phone') editPhone(id);
-        else if (act === 'device') editDevice(id);
-        else if (act === 'disable') disableMember(id);
-        else if (act === 'restore') restoreMember(id);
+        // data-source="real" 表示该行来自服务端真实列表；模拟会员行没有该属性
+        const source = btn.dataset.source;
+        if (act === 'view') viewDetail(id, source);
+        else if (act === 'renew') renewMember(id, source);
+        else if (act === 'phone') editPhone(id, source);
+        else if (act === 'device') editDevice(id, source);
+        else if (act === 'disable') disableMember(id, source);
+        else if (act === 'restore') restoreMember(id, source);
       });
     });
   }
 
-  // ========== 即将到期 ==========
+  // ========== 即将到期（真实数据） ==========
+  // 后端契约：GET /api/admin/members?status=expiring 由服务端按 vip/start/end 计算状态；
+  // 排序固定 id DESC，本页无分页控件，故一次取 pageSize=100（后端上限）后在本地按剩余天数升序还原原排序
+  const EXPIRING_LOAD_ERROR_TEXT = {
+    members_list_failed: '服务端查询失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证',
+    forbidden: '无权限访问'
+  };
+
+  async function loadExpiringMembers() {
+    const p = state.expiringPage;
+    const requestId = ++expiringRequestSeq;
+    p.loading = true;
+    p.error = null;
+    try {
+      const res = await api('GET', '/members?status=expiring&page=1&pageSize=' + p.pageSize);
+      if (requestId !== expiringRequestSeq) return;
+      const data = (res && res.data) || {};
+      p.list = (Array.isArray(data.list) ? data.list : []).map(normalizeMember);
+      p.total = Number(data.total) || 0;
+      p.totalPages = Math.max(1, Number(data.totalPages) || 1);
+      p.loaded = true;
+    } catch (err) {
+      if (requestId !== expiringRequestSeq) return;
+      // 失败不伪装成空数据，也不回退模拟数组
+      p.list = [];
+      p.total = 0;
+      p.totalPages = 1;
+      p.loaded = false;
+      const code = err && err.msg ? String(err.msg) : '';
+      p.error = EXPIRING_LOAD_ERROR_TEXT[code] || code || '网络异常或响应不可用';
+      toast('即将到期会员加载失败：' + p.error, 'error');
+    } finally {
+      if (requestId === expiringRequestSeq) {
+        p.loading = false;
+        renderExpiring();
+      }
+    }
+  }
+
   function renderExpiring() {
-    const list = members.filter(m => statusOf(m) === 'expiring')
-      .sort((a, b) => daysLeft(a) - daysLeft(b));
-    $('expiringTable').innerHTML = list.map(m => {
-      const left = daysLeft(m);
-      return `<tr>
+    const p = state.expiringPage;
+    const tbody = $('expiringTable');
+    if (!tbody) return;
+
+    if (p.error) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--danger);padding:40px 0;">加载失败：${escapeHtml(p.error)}</td></tr>`;
+      return;
+    }
+    if (p.loading && !p.list.length) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:40px 0;">加载中…</td></tr>`;
+      return;
+    }
+    if (!p.list.length) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无即将到期会员</td></tr>`;
+      return;
+    }
+
+    // 保留原有排序：剩余天数升序；同天数按 ID 升序，保证顺序稳定
+    const list = p.list.slice().sort((a, b) => (a.days_left - b.days_left) || (a.id - b.id));
+    const rows = list.map(m => `<tr>
         <td>${m.id}</td>
         <td>${escapeHtml(m.phone)}</td>
         <td title="${escapeHtml(m.device_id)}">${escapeHtml(maskDevice(m.device_id))}</td>
         <td>${fmtDate(m.end_time)}</td>
-        <td><span class="badge expiring">${left} 天</span></td>
+        <td><span class="badge expiring">${m.days_left} 天</span></td>
         <td><div class="row-actions">
-          <button class="action-btn" data-act="renew" data-id="${m.id}">续费</button>
-          <button class="action-btn" data-act="view" data-id="${m.id}">详情</button>
+          <button class="action-btn" data-act="renew" data-id="${m.id}" data-source="real">续费</button>
+          <button class="action-btn" data-act="view" data-id="${m.id}" data-source="real">详情</button>
         </div></td>
-      </tr>`;
-    }).join('') || `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无即将到期会员</td></tr>`;
+      </tr>`);
 
-    $('expiringTable').querySelectorAll('[data-act]').forEach(btn => {
+    // 后端 pageSize 上限 100：超出时明确提示，不静默截断
+    if (p.total > list.length) {
+      rows.push(`<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:12px 0;">仅显示前 ${list.length} 条，共 ${p.total} 条</td></tr>`);
+    }
+    tbody.innerHTML = rows.join('');
+
+    tbody.querySelectorAll('[data-act]').forEach(btn => {
       btn.addEventListener('click', () => {
         const id = parseInt(btn.dataset.id, 10);
-        if (btn.dataset.act === 'renew') renewMember(id);
-        else viewDetail(id);
+        if (btn.dataset.act === 'renew') renewMember(id, 'real');
+        else viewDetail(id, 'real');
       });
     });
   }
 
-  // ========== 已停用会员 ==========
+  // ========== 已停用会员（真实数据） ==========
+  // 后端契约：GET /api/admin/members?status=disabled 由服务端按 vip / start_time / end_time 计算状态
+  // （vip != 1，或 start_time / end_time <= 0 均判定为 disabled）；排序固定 id DESC，
+  // 本页无分页控件，故一次取 pageSize=100（后端上限）后在本地按 ID 升序还原原排序
+  const DISABLED_LOAD_ERROR_TEXT = {
+    members_list_failed: '服务端查询失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证',
+    forbidden: '无权限访问'
+  };
+
+  async function loadDisabledMembers() {
+    const p = state.disabledPage;
+    const requestId = ++disabledRequestSeq;
+    p.loading = true;
+    p.error = null;
+    renderDisabled();
+    try {
+      const res = await api('GET', '/members?status=disabled&page=1&pageSize=' + p.pageSize);
+      if (requestId !== disabledRequestSeq) return;
+      const data = (res && res.data) || {};
+      if (!Array.isArray(data.list)) {
+        throw apiError('invalid_json', 200, 200, '返回数据格式异常');
+      }
+      p.list = data.list.map(normalizeMember);
+      p.total = Number(data.total) || 0;
+      p.totalPages = Math.max(1, Number(data.totalPages) || 1);
+      p.loaded = true;
+    } catch (err) {
+      if (requestId !== disabledRequestSeq) return;
+      // 失败不伪装成空数据，也不回退模拟数组 members
+      p.list = [];
+      p.total = 0;
+      p.totalPages = 1;
+      p.loaded = false;
+      const code = err && err.msg ? String(err.msg) : '';
+      p.error = DISABLED_LOAD_ERROR_TEXT[code] || code || '网络异常或响应不可用';
+      toast('已停用会员加载失败：' + p.error, 'error');
+    } finally {
+      if (requestId === disabledRequestSeq) {
+        p.loading = false;
+        renderDisabled();
+      }
+    }
+  }
+
   function renderDisabled() {
-    const list = members.filter(m => statusOf(m) === 'disabled');
-    $('disabledTable').innerHTML = list.map(m => `<tr>
+    const p = state.disabledPage;
+    const tbody = $('disabledTable');
+    if (!tbody) return;
+
+    if (p.error) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--danger);padding:40px 0;">加载失败：${escapeHtml(p.error)}</td></tr>`;
+      return;
+    }
+    if (p.loading && !p.loaded) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:40px 0;">加载中…</td></tr>`;
+      return;
+    }
+    if (!p.list.length) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无已停用会员</td></tr>`;
+      return;
+    }
+
+    // 保留原有排序：ID 升序
+    const list = p.list.slice().sort((a, b) => a.id - b.id);
+    const rows = list.map(m => `<tr>
       <td>${m.id}</td>
       <td>${escapeHtml(m.phone)}</td>
       <td title="${escapeHtml(m.device_id)}">${escapeHtml(maskDevice(m.device_id))}</td>
       <td>${fmtDate(m.updated_at)}</td>
       <td>${escapeHtml(m.remark || '—')}</td>
       <td><div class="row-actions">
-        <button class="action-btn" data-act="restore" data-id="${m.id}">恢复</button>
-        <button class="action-btn" data-act="view" data-id="${m.id}">详情</button>
+        <button class="action-btn" data-act="restore" data-id="${m.id}" data-source="real">恢复</button>
+        <button class="action-btn" data-act="view" data-id="${m.id}" data-source="real">详情</button>
       </div></td>
-    </tr>`).join('') || `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无已停用会员</td></tr>`;
+    </tr>`);
 
-    $('disabledTable').querySelectorAll('[data-act]').forEach(btn => {
+    // 后端 pageSize 上限 100：超出时明确提示，不静默截断
+    if (p.total > list.length) {
+      rows.push(`<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:12px 0;">仅显示前 ${list.length} 条，共 ${p.total} 条</td></tr>`);
+    }
+    tbody.innerHTML = rows.join('');
+
+    tbody.querySelectorAll('[data-act]').forEach(btn => {
       btn.addEventListener('click', () => {
         const id = parseInt(btn.dataset.id, 10);
-        if (btn.dataset.act === 'restore') restoreMember(id);
-        else viewDetail(id);
+        if (btn.dataset.act === 'restore') restoreMember(id, 'real');
+        else viewDetail(id, 'real');
       });
     });
   }
 
-  // ========== 操作日志（真实 API，固定第一页） ==========
+  // ========== 操作日志（真实 API，支持类型筛选与分页） ==========
   async function loadLogs() {
     const p = state.logPage;
     // 每次调用都取新序号；旧请求返回时序号已过期，只负责退出
     const requestId = ++logsRequestSeq;
+    const reqPage = p.page;
 
     p.loading = true;
     p.error = null;
     renderLogs(); // 首次显示「加载中…」
 
     try {
-      const res = await api('GET', '/logs?page=1&pageSize=10');
+      const query = '?page=' + reqPage + '&pageSize=10'
+        + (state.logFilters.type ? '&type=' + encodeURIComponent(state.logFilters.type) : '');
+      const res = await api('GET', '/logs' + query);
       if (requestId !== logsRequestSeq) return; // 旧请求：丢弃响应，不写任何共享状态
 
       const data = res && res.data ? res.data : null;
@@ -711,10 +1042,20 @@
         throw apiError('invalid_json', 200, 200, '返回数据格式异常');
       }
 
+      const total = Number(data.total) || 0;
+      const totalPages = Number(data.totalPages) > 0 ? Number(data.totalPages) : 1;
+
+      // 越界：只能以「返回列表为空 + 请求页码 > totalPages」判定；data.page 只是请求页码回显
+      if (data.list.length === 0 && reqPage > totalPages && reqPage > 1) {
+        if (requestId !== logsRequestSeq) return; // 回落请求发出前再确认仍是最新请求
+        p.page = totalPages;
+        return loadLogs();
+      }
+
       p.list = data.list;
-      p.total = Number(data.total) || 0;
-      p.totalPages = Number(data.totalPages) > 0 ? Number(data.totalPages) : 1;
-      p.page = Number(data.page) > 0 ? Number(data.page) : 1;
+      p.total = total;
+      p.totalPages = totalPages;
+      p.page = Number(data.page) > 0 ? Number(data.page) : reqPage;
       p.pageSize = Number(data.pageSize) > 0 ? Number(data.pageSize) : 10;
       p.loaded = true;
       p.loading = false;
@@ -738,21 +1079,24 @@
 
     // 失败：只显示错误与重试入口，不回退模拟数据
     if (p.error) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--danger);padding:40px 0;">加载失败：${escapeHtml(p.error)}<br><button class="page-btn" id="logReloadBtn" style="margin-top:12px;">重新加载</button></td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--danger);padding:40px 0;">加载失败：${escapeHtml(p.error)}<br><button class="page-btn" id="logReloadBtn" style="margin-top:12px;">重新加载</button></td></tr>`;
       const reloadBtn = $('logReloadBtn');
       if (reloadBtn) reloadBtn.addEventListener('click', () => loadLogs());
+      renderLogPagination();
       return;
     }
 
     // 首次加载：整表显示加载中
     if (p.loading && !p.loaded) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:40px 0;">加载中…</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:40px 0;">加载中…</td></tr>`;
+      renderLogPagination();
       return;
     }
 
     // 空数据
     if (!p.list.length) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无日志</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无日志</td></tr>`;
+      renderLogPagination();
       return;
     }
 
@@ -762,11 +1106,127 @@
       <td>${escapeHtml(l.admin)}</td>
       <td><span class="badge active" style="min-width:70px;text-align:center;">${escapeHtml(LOG_ACTION_LABELS[l.action] || l.action)}</span></td>
       <td>${escapeHtml(l.target)}</td>
+      <td>${l.detail ? escapeHtml(l.detail) : '—'}</td>
       <td>${escapeHtml(LOG_RESULT_LABELS[l.result] || l.result)}</td>
     </tr>`).join('');
+    renderLogPagination();
+  }
+
+  // 日志分页信息与按钮（独立于会员页的 pageInfo / pageButtons）
+  function renderLogPagination() {
+    const p = state.logPage;
+    const info = $('logsPageInfo');
+    const box = $('logsPageButtons');
+    if (!info || !box) return;
+
+    if (p.error) {
+      info.textContent = '加载失败';
+      renderLogPageButtons(1);
+      return;
+    }
+    if (p.loading && !p.loaded) {
+      info.textContent = '加载中…';
+      box.innerHTML = '';
+      return;
+    }
+    const totalPages = p.totalPages > 0 ? p.totalPages : 1;
+    info.textContent = '共 ' + p.total + ' 条，第 ' + p.page + ' / ' + totalPages + ' 页';
+    renderLogPageButtons(totalPages);
+  }
+
+  function renderLogPageButtons(totalPages) {
+    const p = state.logPage;
+    const box = $('logsPageButtons');
+    if (!box) return;
+
+    let html = `<button class="page-btn" data-page="${p.page - 1}" ${p.page <= 1 ? 'disabled' : ''}>上一页</button>`;
+    for (let i = 1; i <= totalPages; i++) {
+      if (totalPages > 7 && Math.abs(i - p.page) > 2 && i !== 1 && i !== totalPages) {
+        if (i === 2 || i === totalPages - 1) html += `<span class="page-btn" style="border:none;">…</span>`;
+        continue;
+      }
+      html += `<button class="page-btn ${i === p.page ? 'active' : ''}" data-page="${i}">${i}</button>`;
+    }
+    html += `<button class="page-btn" data-page="${p.page + 1}" ${p.page >= totalPages ? 'disabled' : ''}>下一页</button>`;
+    box.innerHTML = html;
+    box.querySelectorAll('.page-btn[data-page]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = parseInt(btn.dataset.page, 10);
+        if (target >= 1 && target <= totalPages) {
+          state.logPage.page = target;
+          loadLogs();
+        }
+      });
+    });
   }
 
   // ========== 新增会员 ==========
+  // 真实新增错误码 → 中文提示（契约见 functions/api/admin/members.js）
+  const ADD_MEMBER_ERROR_TEXT = {
+    invalid_phone: '请输入正确的 11 位手机号',
+    phone_exists: '该手机号已被其他会员使用',
+    device_id_required: '请输入设备 ID',
+    device_id_too_long: '设备 ID 不能超过 128 字符',
+    device_id_exists: '该设备 ID 已被其他会员使用',
+    invalid_days: '会员天数需为 1–3650 的整数',
+    member_readback_failed: '新增成功但读取失败，请刷新列表确认',
+    member_create_failed: '新增会员失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证'
+  };
+  // 错误码与表单字段的对应关系
+  const ADD_MEMBER_FIELD = {
+    invalid_phone: 'phone',
+    phone_exists: 'phone',
+    device_id_required: 'device',
+    device_id_too_long: 'device',
+    device_id_exists: 'device',
+    invalid_days: 'days'
+  };
+  // 防止重复提交：请求进行中忽略再次点击
+  let addInFlight = false;
+
+  function showAddFieldError(field, text) {
+    const map = {
+      phone: { input: 'fPhone', err: 'ePhone' },
+      device: { input: 'fDevice', err: 'eDevice' },
+      days: { input: 'fDays', err: 'eDays' }
+    };
+    const ids = map[field];
+    if (!ids) return;
+    const errEl = $(ids.err);
+    if (!errEl) return;
+    errEl.textContent = text;
+    errEl.classList.add('show');
+    const input = $(ids.input);
+    if (input) input.classList.add('error');
+  }
+
+  async function submitRealAddMember(payload, btn) {
+    if (addInFlight) return;
+    addInFlight = true;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      await api('POST', '/members', payload);
+      invalidateLogs(); // 新增成功：服务端已写日志，标记两份日志缓存过期
+      closeModal();
+      toast('会员新增成功');
+      await loadMembers();
+    } catch (err) {
+      const code = err && err.msg ? String(err.msg) : '';
+      const text = ADD_MEMBER_ERROR_TEXT[code] || (err && err.msg) || '新增会员失败，请稍后重试';
+      // 失败时弹窗保留，能定位到字段的错误同时写入对应表单提示
+      showAddFieldError(ADD_MEMBER_FIELD[code], text);
+      toast(text, 'error');
+    } finally {
+      addInFlight = false;
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = '确认新增';
+      }
+    }
+  }
+
   function openAddMember() {
     openModal(`
       <div class="modal-header">
@@ -803,11 +1263,10 @@
     $('btnConfirmAdd').addEventListener('click', confirmAdd);
   }
 
-  function confirmAdd() {
+  async function confirmAdd() {
     const phone = $('fPhone').value.trim();
     const device = $('fDevice').value.trim();
-    const days = parseInt($('fDays').value, 10);
-    const remark = $('fRemark').value.trim();
+    const days = Number($('fDays').value.trim());
     let ok = true;
 
     $('ePhone').classList.remove('show');
@@ -822,11 +1281,6 @@
       $('ePhone').classList.add('show');
       $('fPhone').classList.add('error');
       ok = false;
-    } else if (members.some(m => m.phone === phone)) {
-      $('ePhone').textContent = '该手机号已存在';
-      $('ePhone').classList.add('show');
-      $('fPhone').classList.add('error');
-      ok = false;
     }
     if (!device) {
       $('eDevice').textContent = '请输入设备 ID';
@@ -838,32 +1292,37 @@
       $('eDevice').classList.add('show');
       $('fDevice').classList.add('error');
       ok = false;
-    } else if (members.some(m => m.device_id.toLowerCase() === device.toLowerCase())) {
-      $('eDevice').textContent = '该设备 ID 已存在';
-      $('eDevice').classList.add('show');
-      $('fDevice').classList.add('error');
-      ok = false;
     }
-    if (!days || days <= 0) {
-      $('eDays').textContent = '请输入大于 0 的天数';
+    if (!Number.isSafeInteger(days) || days < 1 || days > 3650) {
+      $('eDays').textContent = '会员天数需为 1–3650 的整数';
       $('eDays').classList.add('show');
       $('fDays').classList.add('error');
       ok = false;
     }
     if (!ok) return;
 
-    const m = makeMember({ phone, device_id: device, days, remark });
-    members.unshift(m);
-    addLog('新增会员', phone, '成功 +' + days + '天');
-    closeModal();
-    toast('会员新增成功');
-    render();
+    // 真实新增：调用 POST API，不写本地模拟数组，也不在前端补写日志（服务端已记录）
+    await submitRealAddMember({ phone: phone, deviceId: device, days: days }, $('btnConfirmAdd'));
   }
 
   // ========== 查看详情 ==========
-  function viewDetail(id) {
-    const m = members.find(x => x.id === id);
-    if (!m) return;
+  // 真实会员 DTO 查找：主列表、「即将到期」、「已停用」列表均为后端真实 DTO，共用同一查找入口
+  function findRealMember(id) {
+    return state.memberPage.list.find(x => x.id === id) ||
+      state.expiringPage.list.find(x => x.id === id) ||
+      state.disabledPage.list.find(x => x.id === id) || null;
+  }
+
+  function viewDetail(id, source) {
+    // 真实会员只从服务端列表 DTO 取数；模拟会员只从本地 members 取数，两者互不回退
+    const isReal = source === 'real';
+    const m = isReal
+      ? findRealMember(id)
+      : members.find(x => x.id === id);
+    if (!m) {
+      toast(isReal ? '该会员不在当前列表中，请刷新后重试' : '会员不存在', 'error');
+      return;
+    }
     const s = statusOf(m);
     openModal(`
       <div class="modal-header">
@@ -891,9 +1350,53 @@
   }
 
   // ========== 续费 ==========
-  function renewMember(id) {
-    const m = members.find(x => x.id === id);
-    if (!m) return;
+  // 真实会员续费错误码 → 中文提示（契约见 functions/api/admin/members/[id].js）
+  const RENEW_ERROR_TEXT = {
+    invalid_days: '续费天数不合法（需为 1～3650 的整数）',
+    invalid_action: '不支持的续费请求',
+    member_not_found: '会员不存在或已被删除',
+    member_update_failed: '续费失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证'
+  };
+  // 防止重复提交：请求进行中忽略再次点击
+  let renewInFlight = false;
+
+  async function submitRealRenew(id, days, btn) {
+    if (renewInFlight) return;
+    renewInFlight = true;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      await api('PATCH', '/members/' + id, { action: 'renew', days: days });
+      invalidateLogs(); // 续费成功：服务端已写日志，标记两份日志缓存过期
+      closeModal();
+      toast('续费成功，增加 ' + days + ' 天');
+      // 成功后刷新真实列表，保留当前页码与筛选条件
+      await loadMembers();
+      // 从「即将到期」页发起时同步刷新该页
+      if (state.view === 'expiring') loadExpiringMembers();
+    } catch (err) {
+      const code = err && err.msg ? String(err.msg) : '';
+      toast(RENEW_ERROR_TEXT[code] || (err && err.msg) || '续费失败，请稍后重试', 'error');
+    } finally {
+      renewInFlight = false;
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = '确认续费';
+      }
+    }
+  }
+
+  function renewMember(id, source) {
+    // 真实会员只从服务端列表 DTO 取数；模拟会员只从本地 members 取数，两者互不回退
+    const isReal = source === 'real';
+    const m = isReal
+      ? findRealMember(id)
+      : members.find(x => x.id === id);
+    if (!m) {
+      toast(isReal ? '该会员不在当前列表中，请刷新后重试' : '会员不存在', 'error');
+      return;
+    }
     const defaultDays = $('defaultDays') ? $('defaultDays').value : '30';
     openModal(`
       <div class="modal-header">
@@ -936,12 +1439,17 @@
         }
       });
     });
-    $('btnConfirmRenew').addEventListener('click', () => {
+    $('btnConfirmRenew').addEventListener('click', async () => {
       const customChip = grid.querySelector('.day-chip.selected');
       if (customChip && customChip.dataset.days === 'custom') {
         const v = parseInt($('fCustomDays').value, 10);
         if (!v || v <= 0) { toast('请输入有效的自定义天数', 'error'); return; }
         selectedDays = v;
+      }
+      if (isReal) {
+        // 真实会员：只调用 PATCH API，失败时不会修改任何本地数据
+        await submitRealRenew(id, selectedDays, $('btnConfirmRenew'));
+        return;
       }
       const base = Math.max(m.end_time, nowSec());
       m.end_time = base + selectedDays * DAY;
@@ -955,9 +1463,59 @@
   }
 
   // ========== 修改手机号 ==========
-  function editPhone(id) {
-    const m = members.find(x => x.id === id);
-    if (!m) return;
+  // 真实会员改手机号错误码 → 中文提示（契约见 functions/api/admin/members/[id].js）
+  const EDIT_PHONE_ERROR_TEXT = {
+    invalid_phone: '请输入正确的 11 位手机号',
+    phone_exists: '该手机号已被其他会员使用',
+    member_not_found: '会员不存在或已被删除',
+    member_update_failed: '手机号修改失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证'
+  };
+  // 防止重复提交：请求进行中忽略再次点击
+  let editPhoneInFlight = false;
+
+  async function submitRealEditPhone(id, phone, btn) {
+    if (editPhoneInFlight) return;
+    editPhoneInFlight = true;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      await api('PATCH', '/members/' + id, { action: 'editPhone', phone: phone });
+      invalidateLogs(); // 修改手机号成功：服务端已写日志，标记两份日志缓存过期
+      closeModal();
+      toast('手机号修改成功');
+      await loadMembers();
+    } catch (err) {
+      const code = err && err.msg ? String(err.msg) : '';
+      const text = EDIT_PHONE_ERROR_TEXT[code] || (err && err.msg) || '手机号修改失败，请稍后重试';
+      // 失败时弹窗保留，错误以现有表单提示样式展示
+      const errEl = $('eNewPhone');
+      if (errEl) {
+        errEl.textContent = text;
+        errEl.classList.add('show');
+        const input = $('fNewPhone');
+        if (input) input.classList.add('error');
+      }
+      toast(text, 'error');
+    } finally {
+      editPhoneInFlight = false;
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = '确认修改';
+      }
+    }
+  }
+
+  function editPhone(id, source) {
+    // 真实会员只从服务端列表 DTO 取数；模拟会员只从本地 members 取数，两者互不回退
+    const isReal = source === 'real';
+    const m = isReal
+      ? state.memberPage.list.find(x => x.id === id)
+      : members.find(x => x.id === id);
+    if (!m) {
+      toast(isReal ? '该会员不在当前列表中，请刷新后重试' : '会员不存在', 'error');
+      return;
+    }
     openModal(`
       <div class="modal-header">
         <div class="modal-title">修改手机号</div>
@@ -976,7 +1534,7 @@
         <button class="btn btn-primary" id="btnConfirmPhone">确认修改</button>
       </div>
     `);
-    $('btnConfirmPhone').addEventListener('click', () => {
+    $('btnConfirmPhone').addEventListener('click', async () => {
       const np = $('fNewPhone').value.trim();
       $('eNewPhone').classList.remove('show');
       $('fNewPhone').classList.remove('error');
@@ -984,6 +1542,11 @@
         $('eNewPhone').textContent = '请输入正确的 11 位手机号';
         $('eNewPhone').classList.add('show');
         $('fNewPhone').classList.add('error');
+        return;
+      }
+      if (isReal) {
+        // 真实会员：唯一性由后端排除自身后校验，不查本地模拟数组
+        await submitRealEditPhone(id, np, $('btnConfirmPhone'));
         return;
       }
       if (members.some(x => x.phone === np && x.id !== id)) {
@@ -1003,9 +1566,60 @@
   }
 
   // ========== 修改设备 ID ==========
-  function editDevice(id) {
-    const m = members.find(x => x.id === id);
-    if (!m) return;
+  // 真实会员改设备 ID 错误码 → 中文提示（契约见 functions/api/admin/members/[id].js）
+  const EDIT_DEVICE_ERROR_TEXT = {
+    device_id_required: '请输入设备 ID',
+    device_id_too_long: '设备 ID 不能超过 128 字符',
+    device_id_exists: '该设备 ID 已被其他会员使用',
+    member_not_found: '会员不存在或已被删除',
+    member_update_failed: '设备 ID 修改失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证'
+  };
+  // 防止重复提交：请求进行中忽略再次点击
+  let editDeviceInFlight = false;
+
+  async function submitRealEditDevice(id, deviceId, btn) {
+    if (editDeviceInFlight) return;
+    editDeviceInFlight = true;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      await api('PATCH', '/members/' + id, { action: 'editDevice', deviceId: deviceId });
+      invalidateLogs(); // 修改设备 ID 成功：服务端已写日志，标记两份日志缓存过期
+      closeModal();
+      toast('设备 ID 修改成功');
+      await loadMembers();
+    } catch (err) {
+      const code = err && err.msg ? String(err.msg) : '';
+      const text = EDIT_DEVICE_ERROR_TEXT[code] || (err && err.msg) || '设备 ID 修改失败，请稍后重试';
+      // 失败时弹窗保留，错误以现有表单提示样式展示
+      const errEl = $('eNewDevice');
+      if (errEl) {
+        errEl.textContent = text;
+        errEl.classList.add('show');
+        const input = $('fNewDevice');
+        if (input) input.classList.add('error');
+      }
+      toast(text, 'error');
+    } finally {
+      editDeviceInFlight = false;
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = '确认修改';
+      }
+    }
+  }
+
+  function editDevice(id, source) {
+    // 真实会员只从服务端列表 DTO 取数；模拟会员只从本地 members 取数，两者互不回退
+    const isReal = source === 'real';
+    const m = isReal
+      ? state.memberPage.list.find(x => x.id === id)
+      : members.find(x => x.id === id);
+    if (!m) {
+      toast(isReal ? '该会员不在当前列表中，请刷新后重试' : '会员不存在', 'error');
+      return;
+    }
     openModal(`
       <div class="modal-header">
         <div class="modal-title">修改设备 ID</div>
@@ -1025,7 +1639,7 @@
         <button class="btn btn-primary" id="btnConfirmDevice">确认修改</button>
       </div>
     `);
-    $('btnConfirmDevice').addEventListener('click', () => {
+    $('btnConfirmDevice').addEventListener('click', async () => {
       const nd = $('fNewDevice').value.trim();
       $('eNewDevice').classList.remove('show');
       $('fNewDevice').classList.remove('error');
@@ -1039,6 +1653,11 @@
         $('eNewDevice').textContent = '设备 ID 不能超过 128 字符';
         $('eNewDevice').classList.add('show');
         $('fNewDevice').classList.add('error');
+        return;
+      }
+      if (isReal) {
+        // 真实会员：唯一性由后端排除自身后校验，不查本地模拟数组
+        await submitRealEditDevice(id, nd, $('btnConfirmDevice'));
         return;
       }
       if (members.some(x => x.device_id.toLowerCase() === nd.toLowerCase() && x.id !== id)) {
@@ -1057,9 +1676,50 @@
   }
 
   // ========== 停用 / 恢复 ==========
-  function disableMember(id) {
-    const m = members.find(x => x.id === id);
-    if (!m) return;
+  // 真实会员停用错误码 → 中文提示（契约见 functions/api/admin/members/[id].js）
+  const DISABLE_ERROR_TEXT = {
+    member_not_found: '会员不存在或已被删除',
+    invalid_action: '不支持的停用请求',
+    member_update_failed: '停用失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证'
+  };
+  // 防止重复提交：请求进行中忽略再次点击
+  let disableInFlight = false;
+
+  async function submitRealDisable(id, btn) {
+    if (disableInFlight) return;
+    disableInFlight = true;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      await api('PATCH', '/members/' + id, { action: 'disable' });
+      invalidateLogs(); // 停用成功：服务端已写日志，标记两份日志缓存过期
+      // 成功后才关闭弹窗、提示并刷新真实列表（保留当前页码与筛选条件）
+      closeModal();
+      toast('会员已停用', 'warning');
+      await loadMembers();
+    } catch (err) {
+      const code = err && err.msg ? String(err.msg) : '';
+      toast(DISABLE_ERROR_TEXT[code] || (err && err.msg) || '停用失败，请稍后重试', 'error');
+    } finally {
+      disableInFlight = false;
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = '确认停用';
+      }
+    }
+  }
+
+  function disableMember(id, source) {
+    // 真实会员只从服务端列表 DTO 取数；模拟会员只从本地 members 取数，两者互不回退
+    const isReal = source === 'real';
+    const m = isReal
+      ? state.memberPage.list.find(x => x.id === id)
+      : members.find(x => x.id === id);
+    if (!m) {
+      toast(isReal ? '该会员不在当前列表中，请刷新后重试' : '会员不存在', 'error');
+      return;
+    }
     openModal(`
       <div class="modal-header">
         <div class="modal-title">停用会员</div>
@@ -1074,7 +1734,12 @@
         <button class="btn btn-danger" id="btnConfirmDisable">确认停用</button>
       </div>
     `);
-    $('btnConfirmDisable').addEventListener('click', () => {
+    $('btnConfirmDisable').addEventListener('click', async () => {
+      if (isReal) {
+        // 真实会员：只调用 PATCH API，失败时不会修改任何本地数据
+        await submitRealDisable(id, $('btnConfirmDisable'));
+        return;
+      }
       m.vip = 0;
       m.updated_at = nowSec();
       addLog('停用会员', m.phone, '成功');
@@ -1084,7 +1749,90 @@
     });
   }
 
-  function restoreMember(id) {
+  // 真实会员恢复错误码 → 中文提示（契约见 functions/api/admin/members/[id].js）
+  const RESTORE_ERROR_TEXT = {
+    days_required: '该会员已过期，请填写恢复天数后重试',
+    invalid_days: '恢复天数不合法（需为 1～3650 的整数）',
+    invalid_state: '该会员未过期，恢复时不能指定天数',
+    member_not_found: '会员不存在或已被删除',
+    member_update_failed: '恢复失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    unauthorized: '未通过身份验证'
+  };
+  // 防止重复提交：请求进行中忽略再次点击
+  let restoreInFlight = false;
+
+  async function submitRealRestore(id, days, btn) {
+    if (restoreInFlight) return;
+    restoreInFlight = true;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      // 未过期不传 days；已过期必须传合法整数天数（不做任何默认值兜底）
+      const body = days == null ? { action: 'restore' } : { action: 'restore', days: days };
+      await api('PATCH', '/members/' + id, body);
+      invalidateLogs(); // 恢复成功：服务端已写日志，标记两份日志缓存过期
+      closeModal();
+      toast('会员已恢复');
+      await loadMembers();
+      // 从「已停用」页发起时同步刷新该页（恢复后该会员应从列表消失）
+      if (state.view === 'disabled') await loadDisabledMembers();
+    } catch (err) {
+      const code = err && err.msg ? String(err.msg) : '';
+      toast(RESTORE_ERROR_TEXT[code] || (err && err.msg) || '恢复失败，请稍后重试', 'error');
+    } finally {
+      restoreInFlight = false;
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = '确认恢复';
+      }
+    }
+  }
+
+  function restoreMember(id, source) {
+    if (source === 'real') {
+      // 真实会员只从服务端列表 DTO 取数（主列表 / 即将到期 / 已停用）
+      const dto = findRealMember(id);
+      if (!dto) {
+        toast('该会员不在当前列表中，请刷新后重试', 'error');
+        return;
+      }
+      const expired = !(dto.end_time > nowSec());
+      openModal(`
+        <div class="modal-header">
+          <div class="modal-title">恢复会员</div>
+          <button class="modal-close" onclick="__admin.closeModal()">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="confirm-text">确定要恢复会员 <strong>${escapeHtml(dto.phone)}</strong>（ID: ${dto.id}）吗？</div>
+          ${expired
+            ? `<div class="confirm-text">该会员已过期，请填写恢复天数（1～3650 天），恢复后从当前时间重新计算有效期。</div>
+               <input class="input" id="restoreDays" type="number" min="1" max="3650" placeholder="请输入恢复天数（1-3650）" />`
+            : `<div class="confirm-text">该会员尚未过期，恢复后保留原到期时间（${fmtDate(dto.end_time)}）。</div>`}
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" onclick="__admin.closeModal()">取消</button>
+          <button class="btn btn-primary" id="btnConfirmRestore">确认恢复</button>
+        </div>
+      `);
+      $('btnConfirmRestore').addEventListener('click', async () => {
+        let days = null;
+        if (expired) {
+          const raw = $('restoreDays') ? String($('restoreDays').value).trim() : '';
+          if (!/^[0-9]+$/.test(raw)) {
+            toast('请输入 1～3650 的整数天数', 'error');
+            return;
+          }
+          days = parseInt(raw, 10);
+          if (!(days >= 1 && days <= 3650)) {
+            toast('恢复天数需在 1～3650 之间', 'error');
+            return;
+          }
+        }
+        await submitRealRestore(id, days, $('btnConfirmRestore'));
+      });
+      return;
+    }
+    // 模拟会员：保持原有本地恢复逻辑不变
     const m = members.find(x => x.id === id);
     if (!m) return;
     openModal(`
@@ -1216,6 +1964,12 @@
       state.page = 1;
       loadMembers();
     });
+    // 操作日志类型筛选：与会员筛选完全独立，切换类型后回到第 1 页
+    $('logTypeFilter').addEventListener('change', (e) => {
+      state.logFilters.type = e.target.value;
+      state.logPage.page = 1;
+      loadLogs();
+    });
     // 按下重置时先放弃待执行的防抖，避免失焦触发的旧条件请求与重置请求相互覆盖
     $('btnResetFilter').addEventListener('mousedown', cancelPendingSearch);
     $('btnResetFilter').addEventListener('click', () => {
@@ -1227,15 +1981,6 @@
       $('filterExpire').value = '';
       state.page = 1;
       loadMembers();
-    });
-    // 设置项开关
-    document.querySelectorAll('.toggle').forEach(t => {
-      t.addEventListener('click', () => {
-        t.classList.toggle('on');
-        const name = t.dataset.toggle;
-        const on = t.classList.contains('on');
-        toast((name === 'api' ? '后端 API 接入' : name === 'log' ? '操作审计日志' : '停用确认') + '已' + (on ? '开启' : '关闭'));
-      });
     });
   }
 
