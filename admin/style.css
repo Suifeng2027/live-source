@@ -280,6 +280,9 @@ tbody tr:last-child td { border-bottom: none; }
 .badge.expiring { background: rgba(245, 158, 11, 0.15); color: var(--warning); }
 .badge.expired { background: rgba(239, 68, 68, 0.12); color: var(--danger); }
 .badge.disabled { background: rgba(110, 118, 129, 0.18); color: var(--text-muted); }
+/* 绑定状态：与会员状态使用不同外观，避免把"未绑定"误读成"已停用" */
+.badge.bound { background: var(--accent-soft); color: var(--accent); }
+.badge.unbound { background: rgba(110, 118, 129, 0.10); color: var(--text-muted); border: 1px dashed var(--border); }
 
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .action-btn {

@@ -10,6 +10,8 @@
   const $ = (id) => document.getElementById(id);
   const nowSec = () => Math.floor(Date.now() / 1000);
   const DAY = 86400;
+  // 服务端时间基准：任一次会员列表响应顶层带回的 serverTime，会员状态与剩余天数一律以它为准
+  let serverTimeBase = 0;
 
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
   function fmtDate(sec) {
@@ -36,7 +38,8 @@
   }
   function daysLeft(m) {
     if (!m.end_time || m.end_time <= 0) return -999;
-    return Math.ceil((m.end_time - nowSec()) / DAY);
+    // 与服务端状态判定同源：优先使用列表响应带回的 serverTime
+    return Math.ceil((m.end_time - serverTimeOf()) / DAY);
   }
   const STATUS_LABELS = {
     active: '有效',
@@ -45,15 +48,39 @@
     disabled: '已停用',
     not_started: '未开始'
   };
+  // 绑定状态与会员状态完全独立：未绑定不代表停用，也不改变会员自身的有效期状态
+  const BOUND_LABEL = { bound: '已绑定', unbound: '未绑定' };
 
-  // 优先使用服务端返回的 status（真实会员），缺失时才按模拟字段本地计算
-  function statusOf(m) {
-    if (m && typeof m.status === 'string' && STATUS_LABELS[m.status]) return m.status;
-    if (m.vip === 0) return 'disabled';
-    const left = daysLeft(m);
-    if (left < 0) return 'expired';
-    if (left <= 30) return 'expiring';
+  // 状态判定统一使用服务端时间（列表响应顶层 serverTime），避免管理员本机时间造成误判
+  function serverTimeOf() {
+    return Number.isFinite(serverTimeBase) && serverTimeBase > 0 ? serverTimeBase : nowSec();
+  }
+
+  // 会员状态：判定顺序与后端 computeStatus 保持一致，但**不受绑定状态影响**
+  // 后端 status="unbound" 只表示"未绑定设备"，会员自身的 vip / 起止时间状态必须独立推导
+  function memberStatusOf(m) {
+    if (!m) return '';
+    if (m.status !== 'unbound' && typeof m.status === 'string' && STATUS_LABELS[m.status]) return m.status;
+    const serverTime = serverTimeOf();
+    if (Number(m.vip) !== 1) return 'disabled';
+    if (!(m.start_time > 0) || !(m.end_time > 0)) return 'disabled';
+    if (m.start_time > serverTime) return 'not_started';
+    if (m.end_time < serverTime) return 'expired';
+    if (Math.ceil((m.end_time - serverTime) / DAY) <= 30) return 'expiring';
     return 'active';
+  }
+
+  // 绑定状态：真实会员以后端 bound 为准；本地模拟数据按是否填写设备 ID 判断
+  function isBound(m) {
+    if (!m) return false;
+    if (typeof m.bound === 'boolean') return m.bound;
+    return m.device_id != null && String(m.device_id) !== '';
+  }
+  function boundLabel(m) {
+    return isBound(m) ? BOUND_LABEL.bound : BOUND_LABEL.unbound;
+  }
+  function boundBadgeClass(m) {
+    return isBound(m) ? 'bound' : 'unbound';
   }
   function statusLabel(s) {
     return STATUS_LABELS[s] || s;
@@ -239,7 +266,9 @@
     disable: '停用会员',
     restore: '恢复会员',
     edit_phone: '修改手机号',
-    edit_device: '修改设备ID'
+    edit_device: '修改设备ID',
+    bind_device: '绑定设备',
+    unbind_device: '解绑设备'
   };
   const LOG_RESULT_LABELS = { success: '成功', fail: '失败' };
 
@@ -349,6 +378,13 @@
     state.logPage.loaded = false;
   }
 
+  // 会员写操作成功后使「即将到期」「已停用」两份列表缓存失效：
+  // 只置 loaded=false，不在此发起请求，避免在非当前页面产生额外请求
+  function invalidateMemberLists() {
+    state.expiringPage.loaded = false;
+    state.disabledPage.loaded = false;
+  }
+
   // ========== Toast 提示 ==========
   function toast(msg, type) {
     const el = document.createElement('div');
@@ -357,6 +393,13 @@
     $('toastContainer').appendChild(el);
     setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity 0.3s'; }, 2200);
     setTimeout(() => el.remove(), 2600);
+  }
+
+  // 业务成功但审计日志写入失败（B1.1 logWarning）：仍按成功处理，只额外提示，不重试、不改判失败
+  function notifyLogWarning(res) {
+    if (res && res.logWarning === true) {
+      toast('操作已成功，但审计日志写入失败', 'warning');
+    }
   }
 
   // ========== 弹窗 ==========
@@ -622,11 +665,11 @@
     const f = state.filters;
     return members.filter(m => {
       if (f.phone && !m.phone.includes(f.phone.trim())) return false;
-      if (f.device && !m.device_id.toLowerCase().includes(f.device.trim().toLowerCase())) return false;
-      if (f.status && statusOf(m) !== f.status) return false;
+      if (f.device && String(m.device_id == null ? '' : m.device_id).toLowerCase().indexOf(f.device.trim().toLowerCase()) === -1) return false;
+      if (f.status && memberStatusOf(m) !== f.status) return false;
       if (f.expire) {
         if (f.expire === 'expired') {
-          if (statusOf(m) !== 'expired') return false;
+          if (memberStatusOf(m) !== 'expired') return false;
         } else {
           const left = daysLeft(m);
           if (left < 0 || left > parseInt(f.expire, 10)) return false;
@@ -647,7 +690,10 @@
     return {
       id: num(src.id),
       phone: src.phone == null ? '' : String(src.phone),
-      device_id: src.deviceId == null ? '' : String(src.deviceId),
+      // 未绑定设备时后端返回 deviceId=null，这里保持 null，不再用空串冒充设备 ID
+      device_id: src.deviceId == null ? null : String(src.deviceId),
+      // 绑定状态独立字段：bound=false 只表示未绑定设备，不代表会员已停用
+      bound: src.bound === true,
       vip: num(src.vip),
       start_time: num(src.startTime),
       end_time: num(src.endTime),
@@ -700,6 +746,8 @@
       p.totalPages = Number(data.totalPages) > 0 ? Number(data.totalPages) : 1;
       p.page = Number(data.page) > 0 ? Number(data.page) : state.page;
       p.pageSize = Number(data.pageSize) > 0 ? Number(data.pageSize) : state.pageSize;
+      // 记录服务端时间基准：会员状态与剩余天数一律以它为准
+      serverTimeBase = Number(res.serverTime) > 0 ? Number(res.serverTime) : nowSec();
       p.loaded = true;
       p.loading = false;
       p.error = null;
@@ -730,18 +778,27 @@
   function actionButtons(m, locked) {
     // 真实会员行：各操作均已接入 API，通过 data-source="real" 显式标记真实来源
     if (locked) {
+      const bound = isBound(m);
+      // 未绑定 → 首次绑定（bind）；已绑定 → 更换设备（device）+ 解绑（unbind）
+      const deviceBtn = bound
+        ? `<button class="action-btn" data-act="device" data-id="${m.id}" data-source="real">更换设备</button>`
+        : `<button class="action-btn" data-act="bind" data-id="${m.id}" data-source="real">绑定设备</button>`;
+      const unbindBtn = bound
+        ? `<button class="action-btn danger" data-act="unbind" data-id="${m.id}" data-source="real">解绑</button>`
+        : '';
       return `
       <div class="row-actions">
         <button class="action-btn" data-act="view" data-id="${m.id}" data-source="real">详情</button>
         <button class="action-btn" data-act="renew" data-id="${m.id}" data-source="real">续费</button>
         <button class="action-btn" data-act="phone" data-id="${m.id}" data-source="real">改手机号</button>
-        <button class="action-btn" data-act="device" data-id="${m.id}" data-source="real">改设备ID</button>
-        ${statusOf(m) === 'disabled'
+        ${deviceBtn}
+        ${unbindBtn}
+        ${memberStatusOf(m) === 'disabled'
           ? `<button class="action-btn" data-act="restore" data-id="${m.id}" data-source="real">恢复</button>`
           : `<button class="action-btn danger" data-act="disable" data-id="${m.id}" data-source="real">停用</button>`}
       </div>`;
     }
-    const s = statusOf(m);
+    const s = memberStatusOf(m);
     const disableBtn = s !== 'disabled'
       ? `<button class="action-btn danger" data-act="disable" data-id="${m.id}">停用</button>`
       : `<button class="action-btn" data-act="restore" data-id="${m.id}">恢复</button>`;
@@ -756,13 +813,16 @@
   }
 
   function memberRow(m, locked) {
-    const s = statusOf(m);
+    const s = memberStatusOf(m);
     // not_started 无独立 badge 样式，复用 active 外观但保留正确文案
     const badgeClass = s === 'not_started' ? 'active' : s;
+    const bound = isBound(m);
+    const deviceTitle = bound ? String(m.device_id) : '未绑定';
     return `<tr>
       <td>${m.id}</td>
       <td>${escapeHtml(m.phone)}</td>
-      <td title="${escapeHtml(m.device_id)}">${escapeHtml(maskDevice(m.device_id))}</td>
+      <td title="${escapeHtml(deviceTitle)}">${bound ? escapeHtml(maskDevice(m.device_id)) : '未绑定'}</td>
+      <td><span class="badge ${boundBadgeClass(m)}">${boundLabel(m)}</span></td>
       <td><span class="badge ${badgeClass}">${statusLabel(s)}</span></td>
       <td>${fmtDate(m.start_time)}</td>
       <td>${fmtDate(m.end_time)}</td>
@@ -776,7 +836,7 @@
 
     // 失败：只显示错误与重试入口，不回退旧数据或模拟数据
     if (p.error) {
-      $('memberTable').innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--danger);padding:40px 0;">加载失败：${escapeHtml(p.error)}<br><button class="page-btn" id="memberReloadBtn" style="margin-top:12px;">重新加载</button></td></tr>`;
+      $('memberTable').innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--danger);padding:40px 0;">加载失败：${escapeHtml(p.error)}<br><button class="page-btn" id="memberReloadBtn" style="margin-top:12px;">重新加载</button></td></tr>`;
       $('pageInfo').textContent = '加载失败';
       renderPageButtons(1);
       const reloadBtn = $('memberReloadBtn');
@@ -786,7 +846,7 @@
 
     // 首次加载：整表显示加载中
     if (p.loading && !p.loaded) {
-      $('memberTable').innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:40px 0;">加载中…</td></tr>`;
+      $('memberTable').innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:40px 0;">加载中…</td></tr>`;
       $('pageInfo').textContent = '加载中…';
       renderPageButtons(1);
       return;
@@ -794,7 +854,7 @@
 
     const list = p.list;
     $('memberTable').innerHTML = list.map(m => memberRow(m, true)).join('')
-      || `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无会员数据</td></tr>`;
+      || `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无会员数据</td></tr>`;
 
     $('pageInfo').textContent = `共 ${p.total} 条，第 ${p.page} / ${p.totalPages} 页` + (p.loading ? '（加载中…）' : '');
     renderPageButtons(p.totalPages);
@@ -833,6 +893,9 @@
         else if (act === 'renew') renewMember(id, source);
         else if (act === 'phone') editPhone(id, source);
         else if (act === 'device') editDevice(id, source);
+        // 首次绑定同样使用 editDevice（后端按当前是否绑定决定日志 action 为 bind_device）
+        else if (act === 'bind') editDevice(id, source);
+        else if (act === 'unbind') unbindDevice(id, source);
         else if (act === 'disable') disableMember(id, source);
         else if (act === 'restore') restoreMember(id, source);
       });
@@ -857,6 +920,8 @@
     try {
       const res = await api('GET', '/members?status=expiring&page=1&pageSize=' + p.pageSize);
       if (requestId !== expiringRequestSeq) return;
+      // 本页也可能作为首个访问的会员视图，同样记录服务端时间基准
+      serverTimeBase = Number(res && res.serverTime) > 0 ? Number(res.serverTime) : serverTimeBase;
       const data = (res && res.data) || {};
       p.list = (Array.isArray(data.list) ? data.list : []).map(normalizeMember);
       p.total = Number(data.total) || 0;
@@ -947,6 +1012,8 @@
     try {
       const res = await api('GET', '/members?status=disabled&page=1&pageSize=' + p.pageSize);
       if (requestId !== disabledRequestSeq) return;
+      // 本页也可能作为首个访问的会员视图，同样记录服务端时间基准
+      serverTimeBase = Number(res && res.serverTime) > 0 ? Number(res.serverTime) : serverTimeBase;
       const data = (res && res.data) || {};
       if (!Array.isArray(data.list)) {
         throw apiError('invalid_json', 200, 200, '返回数据格式异常');
@@ -1207,10 +1274,13 @@
     addInFlight = true;
     if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
     try {
-      await api('POST', '/members', payload);
+      const res = await api('POST', '/members', payload);
       invalidateLogs(); // 新增成功：服务端已写日志，标记两份日志缓存过期
+      invalidateMemberLists(); // 新增会改变「即将到期」「已停用」结果集
       closeModal();
       toast('会员新增成功');
+      // 业务已成功：日志写入失败只追加提醒，绝不改判为失败、也不重试
+      notifyLogWarning(res);
       await loadMembers();
     } catch (err) {
       const code = err && err.msg ? String(err.msg) : '';
@@ -1240,9 +1310,9 @@
           <div class="form-error" id="ePhone"></div>
         </div>
         <div class="form-group">
-          <label class="form-label">设备 ID <span class="req">*</span></label>
-          <input class="form-input" id="fDevice" placeholder="设备唯一标识" maxlength="128" />
-          <div class="form-hint">最长 128 字符，不能与现有会员重复</div>
+          <label class="form-label">设备 ID</label>
+          <input class="form-input" id="fDevice" placeholder="设备唯一标识（可留空）" maxlength="128" />
+          <div class="form-hint">可选：留空表示暂不绑定设备，之后可在列表中「绑定设备」；最长 128 字符，不能与现有会员重复</div>
           <div class="form-error" id="eDevice"></div>
         </div>
         <div class="form-group">
@@ -1282,12 +1352,8 @@
       $('fPhone').classList.add('error');
       ok = false;
     }
-    if (!device) {
-      $('eDevice').textContent = '请输入设备 ID';
-      $('eDevice').classList.add('show');
-      $('fDevice').classList.add('error');
-      ok = false;
-    } else if (device.length > 128) {
+    // 设备 ID 选填：为空表示先创建未绑定会员，不做必填校验，只校验长度上限
+    if (device && device.length > 128) {
       $('eDevice').textContent = '设备 ID 不能超过 128 字符';
       $('eDevice').classList.add('show');
       $('fDevice').classList.add('error');
@@ -1302,7 +1368,10 @@
     if (!ok) return;
 
     // 真实新增：调用 POST API，不写本地模拟数组，也不在前端补写日志（服务端已记录）
-    await submitRealAddMember({ phone: phone, deviceId: device, days: days }, $('btnConfirmAdd'));
+    // 设备 ID 留空时必须**省略 deviceId 字段**，绝不发送空字符串
+    const payload = { phone: phone, days: days };
+    if (device) payload.deviceId = device;
+    await submitRealAddMember(payload, $('btnConfirmAdd'));
   }
 
   // ========== 查看详情 ==========
@@ -1323,7 +1392,9 @@
       toast(isReal ? '该会员不在当前列表中，请刷新后重试' : '会员不存在', 'error');
       return;
     }
-    const s = statusOf(m);
+    const s = memberStatusOf(m);
+    const bound = isBound(m);
+    const deviceText = bound ? String(m.device_id) : '未绑定（尚未绑定设备）';
     openModal(`
       <div class="modal-header">
         <div class="modal-title">会员详情</div>
@@ -1333,8 +1404,9 @@
         <div class="detail-list">
           <div class="k">内部 ID</div><div class="v">${m.id}</div>
           <div class="k">手机号</div><div class="v">${escapeHtml(m.phone)}</div>
-          <div class="k">设备 ID</div><div class="v">${escapeHtml(m.device_id)}</div>
-          <div class="k">会员状态</div><div class="v"><span class="badge ${s}">${statusLabel(s)}</span></div>
+          <div class="k">设备 ID</div><div class="v">${escapeHtml(deviceText)}</div>
+          <div class="k">绑定状态</div><div class="v"><span class="badge ${boundBadgeClass(m)}">${boundLabel(m)}</span></div>
+          <div class="k">会员状态</div><div class="v"><span class="badge ${s === 'not_started' ? 'active' : s}">${statusLabel(s)}</span></div>
           <div class="k">开始时间</div><div class="v">${fmtDate(m.start_time)}</div>
           <div class="k">到期时间</div><div class="v">${fmtDate(m.end_time)}</div>
           <div class="k">剩余天数</div><div class="v">${daysLeft(m) >= 0 ? daysLeft(m) + ' 天' : '已过期'}</div>
@@ -1355,8 +1427,11 @@
     invalid_days: '续费天数不合法（需为 1～3650 的整数）',
     invalid_action: '不支持的续费请求',
     member_not_found: '会员不存在或已被删除',
+    member_state_changed: '会员状态已被其他操作改变，请刷新后重试',
+    member_fetch_failed: '读取会员信息失败，请稍后重试',
     member_update_failed: '续费失败，请稍后重试',
     auth_unavailable: '认证服务暂不可用',
+    forbidden: '无权限访问',
     unauthorized: '未通过身份验证'
   };
   // 防止重复提交：请求进行中忽略再次点击
@@ -1367,10 +1442,12 @@
     renewInFlight = true;
     if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
     try {
-      await api('PATCH', '/members/' + id, { action: 'renew', days: days });
+      const res = await api('PATCH', '/members/' + id, { action: 'renew', days: days });
       invalidateLogs(); // 续费成功：服务端已写日志，标记两份日志缓存过期
+      invalidateMemberLists(); // 会员到期时间已变化，两份派生列表需重新拉取
       closeModal();
       toast('续费成功，增加 ' + days + ' 天');
+      notifyLogWarning(res); // 业务已成功，日志失败只追加提醒
       // 成功后刷新真实列表，保留当前页码与筛选条件
       await loadMembers();
       // 从「即将到期」页发起时同步刷新该页
@@ -1468,8 +1545,11 @@
     invalid_phone: '请输入正确的 11 位手机号',
     phone_exists: '该手机号已被其他会员使用',
     member_not_found: '会员不存在或已被删除',
+    member_state_changed: '会员状态已被其他操作改变，请刷新后重试',
+    member_fetch_failed: '读取会员信息失败，请稍后重试',
     member_update_failed: '手机号修改失败，请稍后重试',
     auth_unavailable: '认证服务暂不可用',
+    forbidden: '无权限访问',
     unauthorized: '未通过身份验证'
   };
   // 防止重复提交：请求进行中忽略再次点击
@@ -1480,10 +1560,11 @@
     editPhoneInFlight = true;
     if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
     try {
-      await api('PATCH', '/members/' + id, { action: 'editPhone', phone: phone });
+      const res = await api('PATCH', '/members/' + id, { action: 'editPhone', phone: phone });
       invalidateLogs(); // 修改手机号成功：服务端已写日志，标记两份日志缓存过期
       closeModal();
       toast('手机号修改成功');
+      notifyLogWarning(res); // 业务已成功，日志失败只追加提醒
       await loadMembers();
     } catch (err) {
       const code = err && err.msg ? String(err.msg) : '';
@@ -1572,26 +1653,33 @@
     device_id_too_long: '设备 ID 不能超过 128 字符',
     device_id_exists: '该设备 ID 已被其他会员使用',
     member_not_found: '会员不存在或已被删除',
-    member_update_failed: '设备 ID 修改失败，请稍后重试',
+    member_state_changed: '会员状态已被其他操作改变，请刷新后重试',
+    member_fetch_failed: '读取会员信息失败，请稍后重试',
+    member_readback_failed: '设备信息已提交但读取失败，请刷新列表确认',
+    member_update_failed: '设备绑定或更换失败，请稍后重试',
     auth_unavailable: '认证服务暂不可用',
+    forbidden: '无权限访问',
     unauthorized: '未通过身份验证'
   };
   // 防止重复提交：请求进行中忽略再次点击
   let editDeviceInFlight = false;
 
-  async function submitRealEditDevice(id, deviceId, btn) {
+  // 后端同一个 editDevice action 承担「首次绑定」与「更换设备」两种语义；
+  // isBind 只用于文案（调用前的绑定状态），不改变请求参数
+  async function submitRealEditDevice(id, deviceId, btn, isBind) {
     if (editDeviceInFlight) return;
     editDeviceInFlight = true;
     if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
     try {
-      await api('PATCH', '/members/' + id, { action: 'editDevice', deviceId: deviceId });
-      invalidateLogs(); // 修改设备 ID 成功：服务端已写日志，标记两份日志缓存过期
+      const res = await api('PATCH', '/members/' + id, { action: 'editDevice', deviceId: deviceId });
+      invalidateLogs(); // 绑定/换绑成功：服务端已写日志，标记两份日志缓存过期
       closeModal();
-      toast('设备 ID 修改成功');
+      toast(isBind ? '设备绑定成功' : '设备更换成功');
+      notifyLogWarning(res); // 业务已成功，日志失败只追加提醒
       await loadMembers();
     } catch (err) {
       const code = err && err.msg ? String(err.msg) : '';
-      const text = EDIT_DEVICE_ERROR_TEXT[code] || (err && err.msg) || '设备 ID 修改失败，请稍后重试';
+      const text = EDIT_DEVICE_ERROR_TEXT[code] || (err && err.msg) || '设备绑定或更换失败，请稍后重试';
       // 失败时弹窗保留，错误以现有表单提示样式展示
       const errEl = $('eNewDevice');
       if (errEl) {
@@ -1605,7 +1693,7 @@
       editDeviceInFlight = false;
       if (btn && document.body.contains(btn)) {
         btn.disabled = false;
-        btn.textContent = '确认修改';
+        btn.textContent = isBind ? '确认绑定' : '确认更换';
       }
     }
   }
@@ -1620,23 +1708,29 @@
       toast(isReal ? '该会员不在当前列表中，请刷新后重试' : '会员不存在', 'error');
       return;
     }
+    const bound = isBound(m);
+    const title = bound ? '更换设备' : '绑定设备';
+    const confirmText = bound ? '确认更换' : '确认绑定';
+    const currentText = bound
+      ? `当前设备 ID：<strong>${escapeHtml(maskDevice(m.device_id))}</strong>`
+      : '当前未绑定设备：绑定后该设备即可通过会员校验，会员档案与有效期不变。';
     openModal(`
       <div class="modal-header">
-        <div class="modal-title">修改设备 ID</div>
+        <div class="modal-title">${title}</div>
         <button class="modal-close" onclick="__admin.closeModal()">×</button>
       </div>
       <div class="modal-body">
-        <div class="confirm-text" style="margin-bottom:14px;">当前设备 ID：<strong>${escapeHtml(m.device_id)}</strong></div>
+        <div class="confirm-text" style="margin-bottom:14px;">${currentText}</div>
         <div class="form-group">
-          <label class="form-label">新设备 ID <span class="req">*</span></label>
-          <input class="form-input" id="fNewDevice" maxlength="128" value="${escapeHtml(m.device_id)}" />
-          <div class="form-hint">最长 128 字符，不能与现有会员重复</div>
+          <label class="form-label">${bound ? '新设备 ID' : '设备 ID'} <span class="req">*</span></label>
+          <input class="form-input" id="fNewDevice" maxlength="128" value="${bound ? escapeHtml(m.device_id) : ''}" placeholder="请输入用户设备识别码" />
+          <div class="form-hint">最长 128 字符，不能与其他会员重复</div>
           <div class="form-error" id="eNewDevice"></div>
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" onclick="__admin.closeModal()">取消</button>
-        <button class="btn btn-primary" id="btnConfirmDevice">确认修改</button>
+        <button class="btn btn-primary" id="btnConfirmDevice">${confirmText}</button>
       </div>
     `);
     $('btnConfirmDevice').addEventListener('click', async () => {
@@ -1657,7 +1751,7 @@
       }
       if (isReal) {
         // 真实会员：唯一性由后端排除自身后校验，不查本地模拟数组
-        await submitRealEditDevice(id, nd, $('btnConfirmDevice'));
+        await submitRealEditDevice(id, nd, $('btnConfirmDevice'), !bound);
         return;
       }
       if (members.some(x => x.device_id.toLowerCase() === nd.toLowerCase() && x.id !== id)) {
@@ -1668,9 +1762,93 @@
       }
       m.device_id = nd;
       m.updated_at = nowSec();
-      addLog('修改设备ID', m.phone, '成功');
+      addLog(bound ? '修改设备ID' : '绑定设备', m.phone, '成功');
       closeModal();
-      toast('设备 ID 修改成功');
+      toast(bound ? '设备更换成功' : '设备绑定成功');
+      render();
+    });
+  }
+
+  // ========== 解绑设备（仅已绑定会员） ==========
+  // 后端契约：PATCH /members/:id { action: "unbindDevice" }，只清空 device_id，会员档案与有效期保留
+  const UNBIND_ERROR_TEXT = {
+    device_not_bound: '该会员当前未绑定设备',
+    member_not_found: '会员不存在或已被删除',
+    member_state_changed: '会员状态已被其他操作改变，请刷新后重试',
+    member_fetch_failed: '读取会员信息失败，请稍后重试',
+    member_readback_failed: '解绑已提交但读取失败，请刷新列表确认',
+    member_update_failed: '解绑失败，请稍后重试',
+    auth_unavailable: '认证服务暂不可用',
+    forbidden: '无权限访问',
+    unauthorized: '未通过身份验证'
+  };
+  // 防止重复提交：请求进行中忽略再次点击
+  let unbindInFlight = false;
+
+  async function submitRealUnbind(id, btn) {
+    if (unbindInFlight) return;
+    unbindInFlight = true;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      const res = await api('PATCH', '/members/' + id, { action: 'unbindDevice' });
+      invalidateLogs(); // 解绑成功：服务端已写日志，标记两份日志缓存过期
+      invalidateMemberLists(); // 解绑后该会员不再出现在「已停用」（已绑定口径）等派生列表
+      closeModal();
+      toast('设备已解绑，会员档案与有效期保留');
+      notifyLogWarning(res); // 业务已成功，日志失败只追加提醒
+      await loadMembers();
+    } catch (err) {
+      const code = err && err.msg ? String(err.msg) : '';
+      toast(UNBIND_ERROR_TEXT[code] || (err && err.msg) || '解绑失败，请稍后重试', 'error');
+    } finally {
+      unbindInFlight = false;
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = '确认解绑';
+      }
+    }
+  }
+
+  function unbindDevice(id, source) {
+    // 真实会员只从服务端列表 DTO 取数；模拟会员只从本地 members 取数，两者互不回退
+    const isReal = source === 'real';
+    const m = isReal
+      ? state.memberPage.list.find(x => x.id === id)
+      : members.find(x => x.id === id);
+    if (!m) {
+      toast(isReal ? '该会员不在当前列表中，请刷新后重试' : '会员不存在', 'error');
+      return;
+    }
+    // 未绑定会员不允许发起解绑（前端直接拦截，不产生任何请求）
+    if (!isBound(m)) {
+      toast('该会员当前未绑定设备', 'error');
+      return;
+    }
+    openModal(`
+      <div class="modal-header">
+        <div class="modal-title">解绑设备</div>
+        <button class="modal-close" onclick="__admin.closeModal()">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="confirm-text">确定要解绑会员 <strong>${escapeHtml(m.phone)}</strong>（ID: ${m.id}）的设备吗？</div>
+        <div class="confirm-text">当前设备：<strong>${escapeHtml(maskDevice(m.device_id))}</strong>。解绑后该设备立即失去会员授权，会员档案、手机号与有效期全部保留，可随时重新绑定。</div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" onclick="__admin.closeModal()">取消</button>
+        <button class="btn btn-danger" id="btnConfirmUnbind">确认解绑</button>
+      </div>
+    `);
+    $('btnConfirmUnbind').addEventListener('click', async () => {
+      if (isReal) {
+        // 真实会员：只调用 PATCH API，失败时不会修改任何本地数据
+        await submitRealUnbind(id, $('btnConfirmUnbind'));
+        return;
+      }
+      m.device_id = null;
+      m.updated_at = nowSec();
+      addLog('解绑设备', m.phone, '成功');
+      closeModal();
+      toast('设备已解绑，会员档案与有效期保留');
       render();
     });
   }
@@ -1680,8 +1858,11 @@
   const DISABLE_ERROR_TEXT = {
     member_not_found: '会员不存在或已被删除',
     invalid_action: '不支持的停用请求',
+    member_state_changed: '会员状态已被其他操作改变，请刷新后重试',
+    member_fetch_failed: '读取会员信息失败，请稍后重试',
     member_update_failed: '停用失败，请稍后重试',
     auth_unavailable: '认证服务暂不可用',
+    forbidden: '无权限访问',
     unauthorized: '未通过身份验证'
   };
   // 防止重复提交：请求进行中忽略再次点击
@@ -1692,11 +1873,13 @@
     disableInFlight = true;
     if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
     try {
-      await api('PATCH', '/members/' + id, { action: 'disable' });
+      const res = await api('PATCH', '/members/' + id, { action: 'disable' });
       invalidateLogs(); // 停用成功：服务端已写日志，标记两份日志缓存过期
+      invalidateMemberLists(); // 停用会改变「已停用」结果集，需重新拉取
       // 成功后才关闭弹窗、提示并刷新真实列表（保留当前页码与筛选条件）
       closeModal();
       toast('会员已停用', 'warning');
+      notifyLogWarning(res); // 业务已成功，日志失败只追加提醒
       await loadMembers();
     } catch (err) {
       const code = err && err.msg ? String(err.msg) : '';
@@ -1755,8 +1938,11 @@
     invalid_days: '恢复天数不合法（需为 1～3650 的整数）',
     invalid_state: '该会员未过期，恢复时不能指定天数',
     member_not_found: '会员不存在或已被删除',
+    member_state_changed: '会员状态已被其他操作改变，请刷新后重试',
+    member_fetch_failed: '读取会员信息失败，请稍后重试',
     member_update_failed: '恢复失败，请稍后重试',
     auth_unavailable: '认证服务暂不可用',
+    forbidden: '无权限访问',
     unauthorized: '未通过身份验证'
   };
   // 防止重复提交：请求进行中忽略再次点击
@@ -1769,10 +1955,12 @@
     try {
       // 未过期不传 days；已过期必须传合法整数天数（不做任何默认值兜底）
       const body = days == null ? { action: 'restore' } : { action: 'restore', days: days };
-      await api('PATCH', '/members/' + id, body);
+      const res = await api('PATCH', '/members/' + id, body);
       invalidateLogs(); // 恢复成功：服务端已写日志，标记两份日志缓存过期
+      invalidateMemberLists(); // 恢复会改变「已停用」结果集，需重新拉取
       closeModal();
       toast('会员已恢复');
+      notifyLogWarning(res); // 业务已成功，日志失败只追加提醒
       await loadMembers();
       // 从「已停用」页发起时同步刷新该页（恢复后该会员应从列表消失）
       if (state.view === 'disabled') await loadDisabledMembers();
@@ -1796,7 +1984,8 @@
         toast('该会员不在当前列表中，请刷新后重试', 'error');
         return;
       }
-      const expired = !(dto.end_time > nowSec());
+      // 是否已过期以服务端时间判断，避免管理员本机时间偏差导致天数分支选错
+      const expired = !(dto.end_time > serverTimeOf());
       openModal(`
         <div class="modal-header">
           <div class="modal-title">恢复会员</div>

@@ -110,7 +110,7 @@
             <div class="card-header">
               <div>
                 <div class="card-title">会员管理</div>
-                <div class="card-desc">搜索、筛选、续费、停用等操作实时写入线上会员数据</div>
+                <div class="card-desc">搜索、筛选、续费、绑定/解绑设备等操作实时写入线上会员数据；可先创建未绑定会员，稍后再绑定设备</div>
               </div>
               <button class="btn btn-primary" id="btnAdd">+ 新增会员</button>
             </div>
@@ -122,8 +122,10 @@
                 <option value="">全部状态</option>
                 <option value="active">有效</option>
                 <option value="expiring">即将到期</option>
+                <option value="not_started">未开始</option>
                 <option value="expired">已过期</option>
                 <option value="disabled">已停用</option>
+                <option value="unbound">未绑定</option>
               </select>
               <select class="select" id="filterExpire">
                 <option value="">全部到期时间</option>
@@ -143,7 +145,8 @@
                     <th>ID</th>
                     <th>手机号</th>
                     <th>设备 ID</th>
-                    <th>状态</th>
+                    <th>绑定状态</th>
+                    <th>会员状态</th>
                     <th>开始时间</th>
                     <th>到期时间</th>
                     <th>最近访问</th>
@@ -189,7 +192,7 @@
             <div class="card-header">
               <div>
                 <div class="card-title">已停用会员</div>
-                <div class="card-desc">vip=0 的会员记录</div>
+                <div class="card-desc">已绑定且 vip=0 的会员记录（未绑定会员请到会员管理查看）</div>
               </div>
             </div>
             <div class="table-wrap">
@@ -224,6 +227,8 @@
                 <option value="restore">恢复会员</option>
                 <option value="edit_phone">修改手机号</option>
                 <option value="edit_device">修改设备ID</option>
+                <option value="bind_device">绑定设备</option>
+                <option value="unbind_device">解绑设备</option>
               </select>
             </div>
 

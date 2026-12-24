@@ -10,6 +10,19 @@ export async function onRequestGet(context) {
         return jsonResponse({
             code: 400,
             msg: "deviceId required",
+            status: "invalid_device",
+            serverTime: serverTime
+        }, 400);
+    }
+
+    // 设备 ID 格式非法（超长或含控制字符）：明确拒绝。
+    // 目的：任何异常取值（尤其是空串 / 纯空白）都不得进入 SQL 等值匹配，
+    // 否则会命中库内历史异常记录（如 device_id = ''）。
+    if (!isValidDeviceId(deviceId)) {
+        return jsonResponse({
+            code: 400,
+            msg: "invalid_deviceId",
+            status: "invalid_device",
             serverTime: serverTime
         }, 400);
     }
@@ -41,10 +54,13 @@ export async function onRequestGet(context) {
             .first();
 
         // 未找到设备
+        // status = "unbound" 严格表示"当前设备未绑定任何会员"，
+        // 不指向任何具体手机号会员（匿名接口不得泄露会员身份）
         if (!row) {
             return jsonResponse({
                 code: 0,
                 vip: false,
+                status: "unbound",
                 startTime: 0,
                 endTime: 0,
                 serverTime: serverTime
@@ -70,6 +86,7 @@ export async function onRequestGet(context) {
         return jsonResponse({
             code: 0,
             vip: vip,
+            status: computeStatus(vipFlag, startTime, endTime, serverTime),
             startTime: startTime,
             endTime: endTime,
             serverTime: serverTime
@@ -84,6 +101,29 @@ export async function onRequestGet(context) {
             serverTime: serverTime
         }, 500);
     }
+}
+
+
+// 设备 ID 合法性：仅排除明确异常取值，不限制字符集。
+// Android ID 形态随系统/厂商变化，历史绑定数据也可能是其他标识串，
+// 因此这里只拦截"超长"和"含控制字符"，不做白名单式格式校验（避免误伤存量绑定）。
+function isValidDeviceId(deviceId) {
+    if (typeof deviceId !== "string" || deviceId === "") return false;
+    if (deviceId.length > 128) return false;
+    if (/[\u0000-\u001F\u007F]/.test(deviceId)) return false;
+    return true;
+}
+
+// 会员状态：必须与 admin/members.js、admin/members/[id].js 的判定顺序逐条一致。
+// 设备视角下不返回 unbound（命中行即代表该设备已绑定），
+// 也不返回 expiring（"剩余 ≤30 天"属于后台列表细分，设备侧有效即 active）。
+// vip 字段语义完全不变，本函数只新增 status，不参与 vip 计算。
+function computeStatus(vipFlag, startTime, endTime, serverTime) {
+    if (!vipFlag) return "disabled";
+    if (startTime <= 0 || endTime <= 0) return "disabled";
+    if (serverTime < startTime) return "not_started";
+    if (serverTime > endTime) return "expired";
+    return "active";
 }
 
 
