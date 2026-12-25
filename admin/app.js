@@ -268,7 +268,9 @@
     edit_phone: '修改手机号',
     edit_device: '修改设备ID',
     bind_device: '绑定设备',
-    unbind_device: '解绑设备'
+    unbind_device: '解绑设备',
+    approve_bind_request: '确认绑定申请',
+    reject_bind_request: '拒绝绑定申请'
   };
   const LOG_RESULT_LABELS = { success: '成功', fail: '失败' };
 
@@ -325,6 +327,19 @@
       error: null,
       loaded: false
     },
+    // 设备绑定申请列表（真实数据），与会员列表、日志状态完全隔离
+    bindReqPage: {
+      list: [],
+      total: 0,
+      page: 1,
+      pageSize: 10,
+      totalPages: 1,
+      loading: false,
+      error: null,
+      loaded: false
+    },
+    // 绑定申请筛选条件（独立于会员筛选与日志筛选）
+    bindReqFilters: { status: 'pending' },
     // 操作日志列表的服务端分页缓存（真实数据），与模拟数组 logs 完全隔离
     logPage: {
       list: [],
@@ -416,6 +431,7 @@
   const VIEW_META = {
     dashboard: { title: '首页概览', subtitle: '统计与最近操作记录均来自线上服务' },
     members: { title: '会员管理', subtitle: '搜索、筛选、续费、停用等操作实时写入线上会员数据' },
+    bindRequests: { title: '设备绑定申请', subtitle: '用户端提交的待确认申请；确认后会员正式绑定到申请设备' },
     expiring: { title: '即将到期', subtitle: '有效期剩余 30 天以内的会员' },
     disabled: { title: '已停用会员', subtitle: 'vip=0 的会员记录' },
     logs: { title: '操作日志', subtitle: '所有操作均记录到操作日志' },
@@ -465,6 +481,10 @@
         renderLogs();
         // 首次进入操作日志视图才加载；失败后离开再进入会再次尝试加载
         if (!state.logPage.loaded && !state.logPage.loading) loadLogs();
+        break;
+      case 'bindRequests':
+        renderBindRequests();
+        if (!state.bindReqPage.loaded && !state.bindReqPage.loading) loadBindRequests();
         break;
       case 'settings': break;
     }
@@ -1085,6 +1105,289 @@
         else viewDetail(id, 'real');
       });
     });
+  }
+
+  // ========== 设备绑定申请（真实 API，支持状态筛选与分页） ==========
+  const BIND_REQ_STATUS_LABELS = { pending: '待处理', approved: '已批准', rejected: '已拒绝', expired: '已过期' };
+  const BIND_REQ_STATUS_CLASS = { pending: 'pending', approved: 'active', rejected: 'expired', expired: 'expired' };
+  const BIND_REQ_ERROR_TEXT = {
+    unauthorized: '登录状态已失效，请重新登录',
+    auth_unavailable: '后台鉴权不可用，请联系管理员',
+    request_not_found: '申请不存在，可能已被删除',
+    request_not_pending: '该申请已被处理，请刷新列表',
+    request_expired: '申请已过期，无法确认绑定',
+    member_not_found: '申请对应的会员不存在',
+    phone_mismatch: '申请手机号与会员不一致，无法绑定',
+    member_disabled: '会员已停用，无法绑定',
+    member_expired: '会员已过期，无法绑定',
+    member_not_started: '会员尚未开始，无法绑定',
+    member_already_bound: '会员已绑定其他设备，请先解绑',
+    device_taken: '该设备已绑定其他会员',
+    bind_conflict: '确认失败，请刷新后重试'
+  };
+  let bindReqRequestSeq = 0;
+  let bindReqActionInFlight = false; // 单飞锁：确认/拒绝期间禁止重复提交
+
+  async function loadBindRequests() {
+    const p = state.bindReqPage;
+    const requestId = ++bindReqRequestSeq;
+    const reqPage = p.page;
+
+    p.loading = true;
+    p.error = null;
+    renderBindRequests();
+
+    try {
+      const status = state.bindReqFilters.status || 'pending';
+      const query = '?status=' + encodeURIComponent(status) + '&page=' + reqPage + '&pageSize=10';
+      const res = await api('GET', '/bind-requests' + query);
+      if (requestId !== bindReqRequestSeq) return; // 旧请求：丢弃响应
+
+      const data = res && res.data ? res.data : null;
+      if (!data || !Array.isArray(data.list)) {
+        throw apiError('invalid_json', 200, 200, '返回数据格式异常');
+      }
+
+      const total = Number(data.total) || 0;
+      const totalPages = Number(data.totalPages) > 0 ? Number(data.totalPages) : 1;
+
+      // 越界回落：只以「空列表 + 请求页 > totalPages」判定
+      if (data.list.length === 0 && reqPage > totalPages && reqPage > 1) {
+        if (requestId !== bindReqRequestSeq) return;
+        p.page = totalPages;
+        return loadBindRequests();
+      }
+
+      p.list = data.list;
+      p.total = total;
+      p.totalPages = totalPages;
+      p.page = Number(data.page) > 0 ? Number(data.page) : reqPage;
+      p.pageSize = Number(data.pageSize) > 0 ? Number(data.pageSize) : 10;
+      p.loaded = true;
+      p.loading = false;
+      p.error = null;
+      updateBindReqBadge();
+      renderBindRequests();
+    } catch (err) {
+      if (requestId !== bindReqRequestSeq) return;
+      p.loading = false;
+      p.loaded = false;
+      p.list = [];
+      p.total = 0;
+      p.totalPages = 1;
+      p.error = (err && typeof err.msg === 'string' && BIND_REQ_ERROR_TEXT[err.msg]) ? BIND_REQ_ERROR_TEXT[err.msg]
+        : (err && (err.msg || err.message)) ? String(err.msg || err.message) : '未知错误';
+      renderBindRequests();
+    }
+  }
+
+  // 待处理数量徽标：只有当前筛选是 pending 时才知道准确值，其它筛选下不猜测
+  function updateBindReqBadge() {
+    const badge = $('bindReqBadge');
+    if (!badge) return;
+    const p = state.bindReqPage;
+    if (state.bindReqFilters.status !== 'pending' || p.error || !p.loaded) {
+      badge.style.display = 'none';
+      return;
+    }
+    const n = Number(p.total) || 0;
+    if (n > 0) {
+      badge.textContent = String(n > 99 ? '99+' : n);
+      badge.style.display = 'inline-block';
+    } else {
+      badge.style.display = 'none';
+    }
+  }
+
+  function renderBindRequests() {
+    const p = state.bindReqPage;
+    const tbody = $('bindReqTable');
+    if (!tbody) return;
+
+    if (p.error) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--danger);padding:40px 0;">加载失败：${escapeHtml(p.error)}<br><button class="page-btn" id="bindReqReloadBtn" style="margin-top:12px;">重新加载</button></td></tr>`;
+      const btn = $('bindReqReloadBtn');
+      if (btn) btn.addEventListener('click', () => loadBindRequests());
+      renderBindReqPagination();
+      return;
+    }
+
+    if (p.loading && !p.loaded) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:40px 0;">加载中…</td></tr>`;
+      renderBindReqPagination();
+      return;
+    }
+
+    if (!p.list.length) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:40px 0;">暂无绑定申请</td></tr>`;
+      renderBindReqPagination();
+      return;
+    }
+
+    tbody.innerHTML = p.list.map(r => {
+      const st = String(r.status || '');
+      const canAct = st === 'pending';
+      const badge = `<span class="badge ${BIND_REQ_STATUS_CLASS[st] || ''}" style="min-width:70px;text-align:center;display:inline-block;">${escapeHtml(BIND_REQ_STATUS_LABELS[st] || st)}</span>`;
+      const ops = canAct
+        ? `<button class="action-btn" data-approve="${r.id}">确认绑定</button>
+           <button class="action-btn danger" data-reject="${r.id}">拒绝</button>`
+        : '—';
+      return `<tr>
+        <td>${escapeHtml(r.phone || '—')}</td>
+        <td><span title="${escapeHtml(r.deviceId || '')}">${escapeHtml(r.deviceId || '—')}</span>
+            <button class="action-btn" data-copy="${escapeHtml(r.deviceId || '')}" style="margin-left:6px;">复制</button></td>
+        <td>${fmtDate(r.createdAt)}</td>
+        <td>${fmtDate(r.expiresAt)}</td>
+        <td>${badge}</td>
+        <td>${escapeHtml(r.processedBy || '—')}</td>
+        <td>${ops}</td>
+      </tr>`;
+    }).join('');
+
+    tbody.querySelectorAll('[data-copy]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const text = btn.dataset.copy || '';
+        if (!text) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => toast('设备 ID 已复制', 'success'))
+            .catch(() => toast('复制失败，请手动选择文本', 'error'));
+        } else {
+          toast('当前环境不支持一键复制', 'error');
+        }
+      });
+    });
+
+    tbody.querySelectorAll('[data-approve]').forEach(btn => {
+      btn.addEventListener('click', () => openBindReqConfirm(btn.dataset.approve, 'approve'));
+    });
+    tbody.querySelectorAll('[data-reject]').forEach(btn => {
+      btn.addEventListener('click', () => openBindReqConfirm(btn.dataset.reject, 'reject'));
+    });
+
+    renderBindReqPagination();
+  }
+
+  function renderBindReqPagination() {
+    const p = state.bindReqPage;
+    const info = $('bindReqPageInfo');
+    const box = $('bindReqPageButtons');
+    if (!info || !box) return;
+
+    if (p.error) { info.textContent = '加载失败'; renderBindReqPageButtons(1); return; }
+    if (p.loading && !p.loaded) { info.textContent = '加载中…'; box.innerHTML = ''; return; }
+    const totalPages = p.totalPages > 0 ? p.totalPages : 1;
+    info.textContent = '共 ' + p.total + ' 条，第 ' + p.page + ' / ' + totalPages + ' 页';
+    renderBindReqPageButtons(totalPages);
+  }
+
+  function renderBindReqPageButtons(totalPages) {
+    const p = state.bindReqPage;
+    const box = $('bindReqPageButtons');
+    if (!box) return;
+
+    let html = `<button class="page-btn" data-page="${p.page - 1}" ${p.page <= 1 ? 'disabled' : ''}>上一页</button>`;
+    for (let i = 1; i <= totalPages; i++) {
+      if (totalPages > 7 && Math.abs(i - p.page) > 2 && i !== 1 && i !== totalPages) {
+        if (i === 2 || i === totalPages - 1) html += `<span class="page-btn" style="border:none;">…</span>`;
+        continue;
+      }
+      html += `<button class="page-btn ${i === p.page ? 'active' : ''}" data-page="${i}">${i}</button>`;
+    }
+    html += `<button class="page-btn" data-page="${p.page + 1}" ${p.page >= totalPages ? 'disabled' : ''}>下一页</button>`;
+    box.innerHTML = html;
+
+    box.querySelectorAll('button[data-page]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = Number(btn.dataset.page);
+        if (!target || target === p.page || p.loading) return;
+        p.page = target;
+        loadBindRequests();
+      });
+    });
+  }
+
+  function openBindReqConfirm(id, action) {
+    if (bindReqActionInFlight) return;
+    const p = state.bindReqPage;
+    const row = p.list.find(x => String(x.id) === String(id));
+    if (!row) { toast('申请数据已过期，请刷新列表', 'error'); return; }
+
+    const isApprove = action === 'approve';
+    const title = isApprove ? '确认绑定设备' : '拒绝绑定申请';
+    const desc = isApprove
+      ? '确认后，该会员将正式绑定到此设备；绑定后原设备（如有）不再生效。'
+      : '拒绝后不会修改会员档案，也不会绑定设备；会员可重新提交申请。';
+    const btnText = isApprove ? '确认绑定' : '确认拒绝';
+
+    openModal(`
+      <div class="modal-header">
+        <div class="modal-title">${title}</div>
+        <button class="modal-close" id="bindReqCancel">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="confirm-text">手机号：<strong>${escapeHtml(row.phone || '—')}</strong></div>
+        <div class="confirm-text" style="word-break:break-all;">设备 ID：<strong>${escapeHtml(row.deviceId || '—')}</strong></div>
+        <div class="confirm-text">申请时间：${fmtDate(row.createdAt)}　过期时间：${fmtDate(row.expiresAt)}</div>
+        <div class="confirm-text" style="color:var(--text-muted);">${desc}</div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="bindReqCancel2">取消</button>
+        <button class="btn ${isApprove ? 'btn-primary' : 'btn-danger'}" id="bindReqSubmit">${btnText}</button>
+      </div>
+    `);
+
+    const close = () => closeModal();
+    const c1 = $('bindReqCancel'); if (c1) c1.addEventListener('click', close);
+    const c2 = $('bindReqCancel2'); if (c2) c2.addEventListener('click', close);
+    const submit = $('bindReqSubmit');
+    if (submit) submit.addEventListener('click', () => submitBindReqAction(row.id, action));
+  }
+
+  async function submitBindReqAction(id, action) {
+    if (bindReqActionInFlight) return;
+    bindReqActionInFlight = true;
+    const submitBtn = $('bindReqSubmit');
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '提交中…'; }
+
+    try {
+      const res = await api('PATCH', '/bind-requests/' + encodeURIComponent(id), { action: action });
+      closeModal();
+      toast(action === 'approve' ? '已确认绑定' : '已拒绝申请', 'success');
+      notifyLogWarning(res);
+
+      // 绑定成功会改变会员设备状态：让会员相关列表失效，下次进入重新拉取
+      if (action === 'approve') {
+        invalidateMemberLists();
+        state.memberPage.loaded = false;
+      }
+      // 刷新申请列表（保留当前筛选与页码）
+      await loadBindRequests();
+      await loadRecentLogsSafely();
+    } catch (err) {
+      // 失败：保留列表状态，只提示错误，不自动重试
+      closeModal();
+      const bizMsg = err && typeof err.msg === 'string' ? err.msg : '';
+      const code = err && err.code != null ? String(err.code) : '';
+      // 后端以 { code: 数字, msg: 语义错误码 } 返回，优先按语义 msg 映射中文
+      const text = BIND_REQ_ERROR_TEXT[bizMsg] || BIND_REQ_ERROR_TEXT[code] || bizMsg || (err && err.message) || '操作失败，请稍后重试';
+      toast(text, 'error');
+      // 状态冲突类错误：刷新列表以便看到最新状态
+      if (bizMsg === 'request_not_pending' || bizMsg === 'request_expired' || bizMsg === 'member_already_bound' || bizMsg === 'device_taken') {
+        await loadBindRequests();
+      }
+    } finally {
+      bindReqActionInFlight = false;
+      const btn = $('bindReqSubmit');
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // 首页「最近操作」若已加载则顺带刷新，避免确认绑定后日志仍是旧快照
+  async function loadRecentLogsSafely() {
+    if (state.dashboard && state.dashboard.recentLogs && state.dashboard.recentLogs.loaded) {
+      state.dashboard.recentLogs.loaded = false;
+      try { await loadRecentLogs(); } catch (_e) { /* 首页刷新失败不影响当前操作结果 */ }
+    }
   }
 
   // ========== 操作日志（真实 API，支持类型筛选与分页） ==========
@@ -2158,6 +2461,13 @@
       state.logFilters.type = e.target.value;
       state.logPage.page = 1;
       loadLogs();
+    });
+    // 绑定申请状态筛选：独立状态，切换后回到第 1 页
+    $('bindReqStatusFilter').addEventListener('change', (e) => {
+      state.bindReqFilters.status = e.target.value;
+      state.bindReqPage.page = 1;
+      updateBindReqBadge();
+      loadBindRequests();
     });
     // 按下重置时先放弃待执行的防抖，避免失焦触发的旧条件请求与重置请求相互覆盖
     $('btnResetFilter').addEventListener('mousedown', cancelPendingSearch);

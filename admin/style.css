@@ -283,6 +283,19 @@ tbody tr:last-child td { border-bottom: none; }
 /* 绑定状态：与会员状态使用不同外观，避免把"未绑定"误读成"已停用" */
 .badge.bound { background: var(--accent-soft); color: var(--accent); }
 .badge.unbound { background: rgba(110, 118, 129, 0.10); color: var(--text-muted); border: 1px dashed var(--border); }
+.badge.pending { background: rgba(245, 158, 11, 0.15); color: var(--warning); }
+
+/* 侧边栏导航待处理数量徽标 */
+.nav-badge {
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: var(--warning);
+  color: #1b1b1b;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
 
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .action-btn {
