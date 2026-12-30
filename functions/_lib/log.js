@@ -59,3 +59,88 @@ export async function writeOpLog(db, opts = {}) {
     return { ok: false, reason: "log_write_failed" };
   }
 }
+
+// 构造 approve 成功日志 statement（不执行），供 D1 db.batch() 与业务更新同事务提交。
+// 只有 A1/A2 已使申请成为 approved、token 与 requestId 匹配、会员设备绑定匹配时，
+// CASE 才返回 NOT NULL 的 action；否则向 op_logs.action 插入 NULL 触发约束错误，
+// 使整个 D1 batch 回滚。
+export function prepareApproveSuccessLog(db, opts = {}) {
+  const source = opts && typeof opts === "object" ? opts : {};
+  const now = Number.isFinite(source.createdAt) ? source.createdAt : Math.floor(Date.now() / 1000);
+  const admin = typeof source.admin === "string" && source.admin.trim() ? source.admin.trim() : "unknown";
+  const requestId = Number(source.requestId);
+  const deviceId = typeof source.deviceId === "string" ? source.deviceId : "";
+  const target = source.target != null ? source.target : null;
+  const detail = source.detail != null ? source.detail : null;
+  const ip = source.ip != null ? source.ip : null;
+  const token = "approve:" + requestId;
+
+  return db
+    .prepare(`
+      INSERT INTO op_logs (
+        created_at, admin, action, target, detail, result, ip,
+        bind_request_id, approval_operation_id
+      )
+      SELECT
+        ?, ?,
+        CASE WHEN EXISTS (
+          SELECT 1
+          FROM bind_requests r
+          JOIN members m ON m.id = r.member_id
+          WHERE r.id = ?
+            AND r.status = 'approved'
+            AND r.approval_operation_id = ?
+            AND r.device_id = ?
+            AND m.device_id = ?
+            AND m.phone = r.phone
+            AND m.vip = 1
+            AND m.start_time > 0
+            AND m.end_time >= ?
+        ) THEN 'approve_bind_request' ELSE NULL END,
+        ?, ?, 'success', ?, ?, ?
+      FROM (SELECT 1)
+    `)
+    .bind(
+      now, admin,
+      requestId, token, deviceId, deviceId, now,
+      target, detail, ip,
+      requestId, token
+    );
+}
+
+// 构造 reject 成功日志 statement（不执行），供 D1 db.batch() 与拒绝更新同事务提交。
+export function prepareRejectSuccessLog(db, opts = {}) {
+  const source = opts && typeof opts === "object" ? opts : {};
+  const now = Number.isFinite(source.createdAt) ? source.createdAt : Math.floor(Date.now() / 1000);
+  const admin = typeof source.admin === "string" && source.admin.trim() ? source.admin.trim() : "unknown";
+  const requestId = Number(source.requestId);
+  const target = source.target != null ? source.target : null;
+  const detail = source.detail != null ? source.detail : null;
+  const ip = source.ip != null ? source.ip : null;
+  const token = "reject:" + requestId;
+
+  return db
+    .prepare(`
+      INSERT INTO op_logs (
+        created_at, admin, action, target, detail, result, ip,
+        bind_request_id, approval_operation_id
+      )
+      SELECT
+        ?, ?,
+        CASE WHEN EXISTS (
+          SELECT 1
+          FROM bind_requests
+          WHERE id = ?
+            AND status = 'rejected'
+            AND approval_operation_id = ?
+        ) THEN 'reject_bind_request' ELSE NULL END,
+        ?, ?, 'success', ?, ?, ?
+      FROM (SELECT 1)
+    `)
+    .bind(
+      now, admin,
+      requestId, token,
+      target, detail, ip,
+      requestId, token
+    );
+}

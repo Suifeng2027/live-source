@@ -1123,6 +1123,9 @@
     member_not_started: '会员尚未开始，无法绑定',
     member_already_bound: '会员已绑定其他设备，请先解绑',
     device_taken: '该设备已绑定其他会员',
+    phone_exists: '该手机号已存在会员档案，请刷新后在会员管理中处理',
+    missing_member_time: '该申请的手机号尚未建档，必须填写会员开始与结束时间',
+    invalid_member_time: '会员时间不合法：必须是 Unix 秒、结束时间晚于开始时间且未过期',
     bind_conflict: '确认失败，请刷新后重试'
   };
   let bindReqRequestSeq = 0;
@@ -1228,12 +1231,14 @@
       const st = String(r.status || '');
       const canAct = st === 'pending';
       const badge = `<span class="badge ${BIND_REQ_STATUS_CLASS[st] || ''}" style="min-width:70px;text-align:center;display:inline-block;">${escapeHtml(BIND_REQ_STATUS_LABELS[st] || st)}</span>`;
+      // memberId 为空 = 该手机号尚未建档，审批时必须由管理员补齐会员起止时间
+      const noMember = r.memberId == null;
       const ops = canAct
         ? `<button class="action-btn" data-approve="${r.id}">确认绑定</button>
            <button class="action-btn danger" data-reject="${r.id}">拒绝</button>`
         : '—';
       return `<tr>
-        <td>${escapeHtml(r.phone || '—')}</td>
+        <td>${escapeHtml(r.phone || '—')}${noMember ? '<span class="badge unbound" style="margin-left:6px;">未建档</span>' : ''}</td>
         <td><span title="${escapeHtml(r.deviceId || '')}">${escapeHtml(r.deviceId || '—')}</span>
             <button class="action-btn" data-copy="${escapeHtml(r.deviceId || '')}" style="margin-left:6px;">复制</button></td>
         <td>${fmtDate(r.createdAt)}</td>
@@ -1313,11 +1318,27 @@
     if (!row) { toast('申请数据已过期，请刷新列表', 'error'); return; }
 
     const isApprove = action === 'approve';
+    // 未建档申请（memberId 为空）：必须由管理员提供会员起止时间，否则后端返回 400
+    const needsMemberTime = isApprove && row.memberId == null;
     const title = isApprove ? '确认绑定设备' : '拒绝绑定申请';
-    const desc = isApprove
-      ? '确认后，该会员将正式绑定到此设备；绑定后原设备（如有）不再生效。'
-      : '拒绝后不会修改会员档案，也不会绑定设备；会员可重新提交申请。';
+    const desc = needsMemberTime
+      ? '该手机号尚未建档：确认后系统会自动创建会员档案并绑定到本设备，会员有效期按下面填写的时间写入。未填写时间无法确认。'
+      : isApprove
+        ? '确认后，该会员将正式绑定到此设备；绑定后原设备（如有）不再生效。'
+        : '拒绝后不会修改会员档案，也不会绑定设备；会员可重新提交申请。';
     const btnText = isApprove ? '确认绑定' : '确认拒绝';
+
+    const timeFields = needsMemberTime ? `
+        <div class="form-group">
+          <label class="form-label">会员开始时间 <span class="req">*</span></label>
+          <input class="form-input" id="bindReqStart" type="datetime-local" step="60" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">会员结束时间 <span class="req">*</span></label>
+          <input class="form-input" id="bindReqEnd" type="datetime-local" step="60" />
+          <div class="form-hint" id="bindReqTzHint"></div>
+        </div>
+        <div class="form-error" id="bindReqTimeError"></div>` : '';
 
     openModal(`
       <div class="modal-header">
@@ -1328,7 +1349,7 @@
         <div class="confirm-text">手机号：<strong>${escapeHtml(row.phone || '—')}</strong></div>
         <div class="confirm-text" style="word-break:break-all;">设备 ID：<strong>${escapeHtml(row.deviceId || '—')}</strong></div>
         <div class="confirm-text">申请时间：${fmtDate(row.createdAt)}　过期时间：${fmtDate(row.expiresAt)}</div>
-        <div class="confirm-text" style="color:var(--text-muted);">${desc}</div>
+        <div class="confirm-text" style="color:var(--text-muted);">${desc}</div>${timeFields}
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" id="bindReqCancel2">取消</button>
@@ -1336,21 +1357,82 @@
       </div>
     `);
 
+    // 时区说明：datetime-local 不带时区，按本机时区解释后转换为 Unix 秒提交
+    const tzHint = $('bindReqTzHint');
+    if (tzHint) {
+      let tzName = '';
+      try {
+        tzName = (Intl.DateTimeFormat().resolvedOptions().timeZone) || '';
+      } catch (_e) {
+        tzName = '';
+      }
+      tzHint.textContent = '按本机时区填写（' + (tzName || '本地时间') +
+        '），提交时会转换为服务端使用的 Unix 秒；结束时间必须晚于开始时间且未过期。';
+    }
+
     const close = () => closeModal();
     const c1 = $('bindReqCancel'); if (c1) c1.addEventListener('click', close);
     const c2 = $('bindReqCancel2'); if (c2) c2.addEventListener('click', close);
     const submit = $('bindReqSubmit');
-    if (submit) submit.addEventListener('click', () => submitBindReqAction(row.id, action));
+    if (submit) {
+      submit.addEventListener('click', () => {
+        if (!needsMemberTime) {
+          submitBindReqAction(row.id, action);
+          return;
+        }
+        const time = readBindReqMemberTime();
+        if (!time) return; // 校验失败：不发请求
+        submitBindReqAction(row.id, action, time);
+      });
+    }
   }
 
-  async function submitBindReqAction(id, action) {
+  // 读取并校验未建档申请的时间输入；返回 null 表示校验失败（已在弹窗内提示）
+  function readBindReqMemberTime() {
+    const startEl = $('bindReqStart');
+    const endEl = $('bindReqEnd');
+    const errEl = $('bindReqTimeError');
+    const showError = (msg) => {
+      if (errEl) { errEl.textContent = msg; errEl.classList.add('show'); }
+    };
+    if (errEl) { errEl.textContent = ''; errEl.classList.remove('show'); }
+
+    const startMs = startEl && startEl.value ? Date.parse(startEl.value) : NaN;
+    const endMs = endEl && endEl.value ? Date.parse(endEl.value) : NaN;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+      showError('请填写完整的会员开始时间和结束时间');
+      return null;
+    }
+
+    const startTime = Math.floor(startMs / 1000);
+    const endTime = Math.floor(endMs / 1000);
+    if (endTime <= startTime) {
+      showError('会员结束时间必须晚于开始时间');
+      return null;
+    }
+    if (endTime <= Math.floor(Date.now() / 1000)) {
+      showError('会员结束时间必须晚于当前时间');
+      return null;
+    }
+
+    return { startTime: startTime, endTime: endTime };
+  }
+
+  async function submitBindReqAction(id, action, memberTime) {
     if (bindReqActionInFlight) return;
     bindReqActionInFlight = true;
     const submitBtn = $('bindReqSubmit');
     if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '提交中…'; }
 
+    const payload = { action: action };
+    // 未建档申请：起止时间（Unix 秒）必须与 action 一起提交，缺失会被后端拒绝
+    if (memberTime) {
+      payload.startTime = memberTime.startTime;
+      payload.endTime = memberTime.endTime;
+    }
+
     try {
-      const res = await api('PATCH', '/bind-requests/' + encodeURIComponent(id), { action: action });
+      const res = await api('PATCH', '/bind-requests/' + encodeURIComponent(id), payload);
       closeModal();
       toast(action === 'approve' ? '已确认绑定' : '已拒绝申请', 'success');
       notifyLogWarning(res);
