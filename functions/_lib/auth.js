@@ -2,6 +2,12 @@
 // 必须完成真实 RS256 验签与 Claims 校验后，才会产出操作人身份；
 // 任何失败一律 fail-closed：凭证问题返回 401，认证配置或 JWKS 不可用返回 503。
 // 不接受 Bearer / Cookie / Cf-Access-Authenticated-User-Email，也不存在放行分支。
+//
+// 身份分两类，都必须先通过完整 RS256 验签与 iss/aud/exp/nbf 校验：
+//   1) 交互式用户身份：payload 含 email → 审计身份为该 email；
+//   2) Service Token 身份：payload 含 common_name（Access 对服务令牌不会写入 email）
+//      → 该值必须精确命中 ACCESS_SERVICE_TOKEN_IDS 白名单，审计身份为
+//      "service-token:<ClientId>"。白名单缺失或为空时，服务令牌一律拒绝。
 
 import { errorResponse } from "./response.js";
 
@@ -10,6 +16,8 @@ const UNKNOWN_KID_COOLDOWN_MS = 60 * 1000; // 未知 kid 的短时负缓存，�
 const JWKS_TIMEOUT_MS = 5000;
 const NBF_LEEWAY_SECONDS = 60;          // nbf 允许的时钟容差（仅 nbf）
 const TEAM_DOMAIN_RE = /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.cloudflareaccess\.com$/i;
+// Service Token 审计身份前缀：与交互式邮箱身份在审计上可区分
+const SERVICE_TOKEN_PREFIX = "service-token:";
 
 let jwksCache = null;      // { teamDomain, fetchedAt, keys: Map<kid, jwk> }
 let jwksInFlight = null;   // Promise<Map>，用于请求合并
@@ -158,7 +166,27 @@ export async function checkAdminAuth(context) {
     }
   }
 
-  // 8) 仅在全部校验通过后读取 email，且不接受任何替代身份
+  // 8) 全部验签与 Claims 校验通过后，才做身份分流。
+  //    common_name 是 Access 对 Service Token 签发的身份字段（此时不存在 email），
+  //    因此它一旦存在就必须走 Service Token 分支，不允许回落到 email 通路。
+  const commonName = typeof payload.common_name === "string" ? payload.common_name.trim() : "";
+  if (commonName !== "") {
+    // 只接受应用令牌；org 级全局会话令牌即使带 common_name 也不放行
+    if (payload.type !== "app") {
+      return unauthorized("service_token_type_invalid");
+    }
+    // 白名单精确比较：不做前缀/通配/正则匹配；白名单为空时任何服务令牌都拒绝
+    if (config.serviceTokenIds.indexOf(commonName) === -1) {
+      return unauthorized("service_token_not_allowed");
+    }
+    if (!context.data || typeof context.data !== "object") {
+      context.data = {};
+    }
+    context.data.admin = SERVICE_TOKEN_PREFIX + commonName;
+    return null;
+  }
+
+  // 9) 交互式用户身份：仅在全部校验通过后读取 email，且不接受任何替代身份
   const email = typeof payload.email === "string" ? payload.email.trim() : "";
   if (email === "" || email.indexOf("@") === -1) {
     return unauthorized("invalid_email");
@@ -187,7 +215,34 @@ function readConfig(env) {
   }
 
   const teamDomain = rawTeam.toLowerCase();
-  return { ok: true, teamDomain: teamDomain, issuer: teamDomain, aud: aud };
+  return {
+    ok: true,
+    teamDomain: teamDomain,
+    issuer: teamDomain,
+    aud: aud,
+    // 服务令牌白名单是可选配置：缺失/为空即“不信任任何服务令牌”，不影响用户身份通路
+    serviceTokenIds: parseServiceTokenIds(env && env.ACCESS_SERVICE_TOKEN_IDS)
+  };
+}
+
+/**
+ * 解析 ACCESS_SERVICE_TOKEN_IDS：逗号分隔的 Service Token Client ID 精确白名单。
+ * - 只允许 Client ID，绝不含 Secret；
+ * - 逐项 trim，空项丢弃，重复项去重；
+ * - 内部含空白的项一律丢弃（无法成为合法 Client ID，也避免被“近似匹配”利用）；
+ * - 任何非法/缺失输入都退化为空数组 → 默认拒绝所有 Service Token（fail-closed）。
+ */
+function parseServiceTokenIds(raw) {
+  const ids = [];
+  if (typeof raw !== "string" || raw === "") return ids;
+  const parts = raw.split(",");
+  for (let i = 0; i < parts.length; i++) {
+    const item = String(parts[i]).trim();
+    if (item === "") continue;
+    if (/\s/.test(item)) continue;
+    if (ids.indexOf(item) === -1) ids.push(item);
+  }
+  return ids;
 }
 
 /** 获取 JWKS（模块级缓存 + 请求合并） */

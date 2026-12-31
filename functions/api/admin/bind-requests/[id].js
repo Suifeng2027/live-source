@@ -591,5 +591,8 @@ export async function onRequestPatch(context) {
 
 export async function onRequest(context) {
   if (context.request.method === "PATCH") return onRequestPatch(context);
+  // 与 members.js / logs.js 保持一致：/api/admin/* 的所有入口都先鉴权，再返回 405
+  const authError = await checkAdminAuth(context);
+  if (authError) return authError;
   return methodNotAllowed();
 }
